@@ -1,0 +1,2 @@
+# Optional bearer token for the metrics web logger.
+# ATLAS_METRICS_TOKEN='replace-with-a-long-random-token'

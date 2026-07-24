@@ -1,0 +1,139 @@
+name: Build and release agent packages
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Set release version
+        id: version
+        shell: bash
+        run: |
+          version="0.1.${GITHUB_RUN_NUMBER}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: |
+          go test -count=1 atlas.go atlas_test.go
+          go vet atlas.go
+
+      - name: Validate Grafana dashboard
+        run: |
+          python3 -m json.tool grafana/dnsnetscapeatlas-dashboard.json >/dev/null
+          node grafana/network-map.test.js
+
+      - name: Build Linux binaries
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            GOOS=linux GOARCH="$arch" CGO_ENABLED=0 \
+              go build -trimpath -ldflags="-s -w -X main.version=$VERSION" \
+              -o "dist/atlas-linux-$arch" atlas.go
+          done
+
+      - name: Build Windows binary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 \
+            go build -trimpath -ldflags="-s -w -X main.version=$VERSION" \
+            -o dist/atlas-windows-amd64.exe atlas.go
+
+      - name: Build deb packages
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: bash packaging/build-deb.sh
+
+      - name: Build Windows ZIP
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: bash packaging/build-windows-zip.sh
+
+      - name: Verify packages
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          for arch in amd64 arm64; do
+            package="dist/dnsnetscapeatlas_${VERSION}_${arch}.deb"
+            test "$(dpkg-deb -f "$package" Package)" = dnsnetscapeatlas
+            test "$(dpkg-deb -f "$package" Version)" = "$VERSION"
+            test "$(dpkg-deb -f "$package" Architecture)" = "$arch"
+          done
+
+          root="$(mktemp -d)"
+          dpkg-deb -x "dist/dnsnetscapeatlas_${VERSION}_amd64.deb" "$root"
+          test "$("$root/opt/dnsnetscapeatlas/atlas" version)" = "$VERSION"
+          diff -u packaging/atlas-agent.json <("$root/opt/dnsnetscapeatlas/atlas" sample-config)
+          rm -rf "$root"
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import zipfile
+
+          version = Path("dist").glob("dnsnetscapeatlas_*_windows_amd64.zip")
+          archive_path = next(version)
+          with zipfile.ZipFile(archive_path) as archive:
+              names = set(archive.namelist())
+              required = {"atlas.exe", "atlas-agent.json", "install-agent.ps1", "uninstall-agent.ps1", "README.md"}
+              assert required <= names, names
+              assert archive.read("atlas.exe").startswith(b"MZ")
+              assert archive.read("atlas-agent.json") == Path("packaging/atlas-agent.json").read_bytes()
+          PY
+
+      - name: Create checksums
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        working-directory: dist
+        run: |
+          cp ../grafana/dnsnetscapeatlas-dashboard.json .
+          sha256sum \
+            "dnsnetscapeatlas_${VERSION}_amd64.deb" \
+            "dnsnetscapeatlas_${VERSION}_arm64.deb" \
+            "dnsnetscapeatlas_${VERSION}_windows_amd64.zip" \
+            dnsnetscapeatlas-dashboard.json > SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          assets=(
+            "dist/dnsnetscapeatlas_${VERSION}_amd64.deb"
+            "dist/dnsnetscapeatlas_${VERSION}_arm64.deb"
+            "dist/dnsnetscapeatlas_${VERSION}_windows_amd64.zip"
+            "dist/dnsnetscapeatlas-dashboard.json"
+            "dist/SHA256SUMS"
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "DnsNetScapeAtlas $VERSION" \
+              --generate-notes
+          fi

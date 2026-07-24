@@ -1,0 +1,21 @@
+[Unit]
+Description=DnsNetScapeAtlas network inventory agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/dnsnetscapeatlas
+EnvironmentFile=-/etc/default/dnsnetscapeatlas
+ExecStart=/opt/dnsnetscapeatlas/atlas run -config /opt/dnsnetscapeatlas/atlas-agent.json
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/dnsnetscapeatlas
+
+[Install]
+WantedBy=multi-user.target

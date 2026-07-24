@@ -1,0 +1,34 @@
+{
+  "host_id": "",
+  "host_name": "",
+  "zone": "auto",
+  "auto_discover_local_subnets": true,
+  "local_subnets": [],
+  "metrics_url": "",
+  "metrics_service": "",
+  "metrics_auth_token": "",
+  "metrics_interval_seconds": 30,
+  "state_file": "atlas-agent-state.json",
+  "interval_seconds": 5,
+  "request_timeout_seconds": 5,
+  "reverse_dns": {
+    "enabled": true,
+    "timeout_milliseconds": 300,
+    "success_ttl_seconds": 86400,
+    "failure_ttl_seconds": 300,
+    "max_lookups_per_cycle": 16
+  },
+  "path_inference": {
+    "enabled": true,
+    "max_paths_per_snapshot": 256
+  },
+  "flow_filter": {
+    "mode": "all",
+    "include_cidr": [],
+    "exclude_cidr": [
+      "127.0.0.0/8"
+    ],
+    "skip_loopback": true
+  },
+  "known_hosts": []
+}

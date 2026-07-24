@@ -12,6 +12,12 @@ const isDark = context.grafana.theme?.isDark ?? true;
 const textColor = isDark ? "#D8D9DA" : "#24292F";
 const mutedColor = isDark ? "#A6A8AB" : "#57606A";
 const panelColor = isDark ? "rgba(24, 27, 31, 0.92)" : "rgba(255, 255, 255, 0.94)";
+const chartWidth = context.panel.chart?.getWidth?.() ?? 1400;
+const chartHeight = context.panel.chart?.getHeight?.() ?? 680;
+const maxVisibleUnmanagedExternal = Math.max(
+  6,
+  Math.min(12, Math.floor((chartWidth - 180) / 115))
+);
 
 function fieldValue(field, index) {
   if (!field?.values) {
@@ -392,7 +398,7 @@ function ensureHostNode(host) {
       zone: host.zone,
       companyPublic: host.companyPublic,
       category: host.zone === "internal" ? 0 : host.zone === "external" ? 1 : 2,
-      symbolSize: 62,
+      symbolSize: 52,
       itemStyle: {
         color: nodeColor(host.zone, primary.subnet),
         borderColor: isDark ? "#101317" : "#FFFFFF",
@@ -442,7 +448,7 @@ function ensureEndpointNode(ip, hostname, zone, subnet, observer = "", isLocal =
       zone: normalizedZone,
       companyPublic,
       category: normalizedZone === "internal" ? 0 : normalizedZone === "external" ? 1 : 2,
-      symbolSize: 48,
+      symbolSize: 34,
       itemStyle: {
         color: nodeColor(normalizedZone, normalizedSubnet),
         borderColor: isDark ? "#101317" : "#FFFFFF",
@@ -574,7 +580,16 @@ for (const row of rowsFor("A", "source_ip")) {
   }
 }
 
-const links = [];
+function directLineStyle(active, transmitBPS) {
+  return {
+    color: active > 0 ? "#4CAF50" : "#8A94A6",
+    opacity: active > 0 ? 0.9 : 0.42,
+    type: active > 0 ? "solid" : "dashed",
+    width: Math.min(5, 1.4 + Math.log2(active + 1) + Math.log10(transmitBPS + 1) / 3),
+  };
+}
+
+let links = [];
 for (const direction of directionalFlows.values()) {
   const details = [...direction.details.values()].map((detail) => ({
     protocol: detail.protocol,
@@ -603,12 +618,7 @@ for (const direction of directionalFlows.values()) {
     label: details.length === 1
       ? `${details[0].protocol}:${details[0].targetPort}`
       : `${details.length} flows`,
-    lineStyle: {
-      color: active > 0 ? "#4CAF50" : "#8A94A6",
-      opacity: active > 0 ? 0.92 : 0.58,
-      type: active > 0 ? "solid" : "dashed",
-      width: Math.min(5, 1.5 + Math.log2(active + 1) + Math.log10(transmitBPS + 1) / 3),
-    },
+    lineStyle: directLineStyle(active, transmitBPS),
   });
 }
 
@@ -704,6 +714,169 @@ for (const row of rowsFor("K", "path_id")) {
   }
 }
 
+function mergeStringLists(left, right) {
+  return [...new Set([...(left ?? []), ...(right ?? [])])].sort();
+}
+
+function compactUnmanagedExternalNodes() {
+  const nodeStats = new Map();
+  for (const node of nodesByID.values()) {
+    nodeStats.set(node.id, { active: 0, transmitBPS: 0, degree: 0 });
+  }
+  for (const link of links) {
+    for (const nodeID of [link.source, link.target]) {
+      const stats = nodeStats.get(nodeID);
+      if (!stats) {
+        continue;
+      }
+      stats.active += number(link.active);
+      stats.transmitBPS += number(link.transmitBPS);
+      stats.degree += 1;
+    }
+  }
+
+  const candidates = [...nodesByID.values()]
+    .filter((node) => !node.host && node.zone === "external" && !node.companyPublic)
+    .sort((left, right) => {
+      const leftStats = nodeStats.get(left.id);
+      const rightStats = nodeStats.get(right.id);
+      return rightStats.active - leftStats.active ||
+        rightStats.transmitBPS - leftStats.transmitBPS ||
+        rightStats.degree - leftStats.degree ||
+        left.id.localeCompare(right.id);
+    });
+  const hidden = candidates.slice(maxVisibleUnmanagedExternal);
+  if (!hidden.length) {
+    return;
+  }
+
+  const hiddenIDs = new Set(hidden.map((node) => node.id));
+  const hiddenStats = hidden.reduce((total, node) => {
+    const stats = nodeStats.get(node.id);
+    total.active += stats.active;
+    total.transmitBPS += stats.transmitBPS;
+    total.incoming += node.incoming;
+    total.outgoing += node.outgoing;
+    return total;
+  }, { active: 0, transmitBPS: 0, incoming: 0, outgoing: 0 });
+  const aggregateID = "aggregate:unmanaged-external";
+  const aggregateNode = {
+    id: aggregateID,
+    name: `Other external (+${hidden.length})`,
+    displayName: `Other external (+${hidden.length})`,
+    hostname: "",
+    ip: "",
+    subnet: "",
+    zone: "external",
+    companyPublic: false,
+    category: 1,
+    symbolSize: 44,
+    itemStyle: {
+      color: "#B94A48",
+      borderColor: isDark ? "#F08A84" : "#8C2F2B",
+      borderWidth: 2,
+      borderType: "dashed",
+    },
+    aggregateExternal: true,
+    hiddenCount: hidden.length,
+    hiddenActive: hiddenStats.active,
+    hiddenTransmitBPS: hiddenStats.transmitBPS,
+    hiddenEndpoints: hidden.slice(0, 12).map((node) => node.displayName),
+    incoming: hiddenStats.incoming,
+    outgoing: hiddenStats.outgoing,
+  };
+  nodesByID.set(aggregateID, aggregateNode);
+
+  const mergedDirections = new Map();
+  const retainedInferred = [];
+  for (const link of links) {
+    const sourceHidden = hiddenIDs.has(link.source);
+    const targetHidden = hiddenIDs.has(link.target);
+    if (link.kind === "inferred") {
+      if (!sourceHidden && !targetHidden) {
+        retainedInferred.push(link);
+      }
+      continue;
+    }
+
+    const source = sourceHidden ? aggregateID : link.source;
+    const target = targetHidden ? aggregateID : link.target;
+    if (source === target) {
+      continue;
+    }
+    const key = `${source}\u001f${target}`;
+    let merged = mergedDirections.get(key);
+    if (!merged) {
+      merged = {
+        id: `direct:${source}:${target}`,
+        kind: "direct",
+        source,
+        target,
+        detailsByKey: new Map(),
+        active: 0,
+        transmitBPS: 0,
+      };
+      mergedDirections.set(key, merged);
+    }
+    merged.active += number(link.active);
+    merged.transmitBPS += number(link.transmitBPS);
+    for (const detail of link.details) {
+      const detailKey = [
+        detail.protocol,
+        detail.targetPort,
+        detail.sourceProcesses.join(","),
+        detail.targetProcesses.join(","),
+      ].join("\u001f");
+      const existing = merged.detailsByKey.get(detailKey);
+      if (!existing) {
+        merged.detailsByKey.set(detailKey, {
+          ...detail,
+          sourceProcesses: [...detail.sourceProcesses],
+          targetProcesses: [...detail.targetProcesses],
+          observers: [...detail.observers],
+          gateways: [...detail.gateways],
+          gatewayInterfaces: [...detail.gatewayInterfaces],
+        });
+        continue;
+      }
+      existing.active += number(detail.active);
+      existing.transmitBPS += number(detail.transmitBPS);
+      existing.sourceProcesses = mergeStringLists(existing.sourceProcesses, detail.sourceProcesses);
+      existing.targetProcesses = mergeStringLists(existing.targetProcesses, detail.targetProcesses);
+      existing.observers = mergeStringLists(existing.observers, detail.observers);
+      existing.gateways = mergeStringLists(existing.gateways, detail.gateways);
+      existing.gatewayInterfaces = mergeStringLists(existing.gatewayInterfaces, detail.gatewayInterfaces);
+    }
+  }
+
+  const compactedDirect = [...mergedDirections.values()].map((merged) => {
+    const details = [...merged.detailsByKey.values()].sort((left, right) =>
+      left.protocol.localeCompare(right.protocol) ||
+      Number(left.targetPort) - Number(right.targetPort)
+    );
+    return {
+      id: merged.id,
+      kind: merged.kind,
+      source: merged.source,
+      target: merged.target,
+      details,
+      active: merged.active,
+      transmitBPS: merged.transmitBPS,
+      label: details.length === 1
+        ? `${details[0].protocol}:${details[0].targetPort}`
+        : `${details.length} flows`,
+      lineStyle: directLineStyle(merged.active, merged.transmitBPS),
+    };
+  });
+  links = [...compactedDirect, ...retainedInferred];
+
+  for (const node of hidden) {
+    nodesByID.delete(node.id);
+  }
+}
+
+compactUnmanagedExternalNodes();
+
 const directedLinks = new Map();
 for (const link of links) {
   const key = `${link.source}\u001f${link.target}`;
@@ -734,28 +907,36 @@ for (const group of directedLinks.values()) {
 
 const nodes = [...nodesByID.values()].sort((left, right) => left.id.localeCompare(right.id));
 
+function applyNodeLabel(node) {
+  node.label = {
+    ...(node.label ?? {}),
+    show: Boolean(node.host || node.zone !== "external" || node.companyPublic || node.aggregateExternal),
+    position: "bottom",
+  };
+}
+
 function positionGrid(items, centerX, centerY, width, rowSpacing) {
   if (!items.length) {
     return;
   }
-  const columns = Math.min(3, Math.max(1, Math.ceil(Math.sqrt(items.length))));
+  const columns = Math.min(6, Math.max(1, Math.ceil(Math.sqrt(items.length * 1.8))));
   const rows = Math.ceil(items.length / columns);
   items.forEach((node, index) => {
     const column = index % columns;
     const row = Math.floor(index / columns);
     node.x = centerX + (column - (columns - 1) / 2) * width;
     node.y = centerY + (row - (rows - 1) / 2) * rowSpacing;
-    node.label = { position: "bottom" };
+    applyNodeLabel(node);
   });
 }
 
 function positionRow(items, centerY, maxSpacing = 220) {
   const sorted = [...items].sort((left, right) => left.id.localeCompare(right.id));
-  const spacing = sorted.length < 2 ? 0 : Math.max(120, Math.min(maxSpacing, 1560 / (sorted.length - 1)));
+  const spacing = sorted.length < 2 ? 0 : Math.max(105, Math.min(maxSpacing, 1440 / (sorted.length - 1)));
   sorted.forEach((node, index) => {
     node.x = (index - (sorted.length - 1) / 2) * spacing;
     node.y = centerY;
-    node.label = { position: "bottom" };
+    applyNodeLabel(node);
   });
 }
 
@@ -800,8 +981,8 @@ sortedLocalGroups.forEach(([, group], index) => {
   const column = index % localGroupColumns;
   const row = Math.floor(index / localGroupColumns);
   const centerX = (column - (localGroupColumns - 1) / 2) * 500;
-  const centerY = 350 + row * 300 - (localGroupRows - 1) * 80;
-  positionGrid(group, centerX, centerY, 150, 155);
+  const centerY = 350 + row * 240 - (localGroupRows - 1) * 70;
+  positionGrid(group, centerX, centerY, 150, 125);
 });
 
 if (!nodes.length) {
@@ -820,6 +1001,16 @@ if (!nodes.length) {
 }
 
 function hostTooltip(node) {
+  if (node.aggregateExternal) {
+    const endpoints = node.hiddenEndpoints.map((endpoint) => escapeHtml(endpoint));
+    return [
+      `<strong>${escapeHtml(node.displayName)}</strong>`,
+      `Hidden endpoints: ${escapeHtml(node.hiddenCount)}`,
+      `Active: ${escapeHtml(node.hiddenActive)} | Traffic: ${escapeHtml(formatBitRate(node.hiddenTransmitBPS))}`,
+      endpoints.length ? `<br/><strong>Most significant endpoints</strong><br/>${endpoints.join("<br/>")}` : "",
+      node.hiddenCount > endpoints.length ? `<br/>+${node.hiddenCount - endpoints.length} more` : "",
+    ].filter(Boolean).join("<br/>");
+  }
   const host = node.host;
   if (!host) {
     return [
@@ -910,8 +1101,6 @@ function inferredLinkTooltip(item) {
   ].join("<br/>");
 }
 
-const chartWidth = context.panel.chart?.getWidth?.() ?? 1400;
-const chartHeight = context.panel.chart?.getHeight?.() ?? 680;
 const graphTop = 90;
 const graphBottom = 50;
 const graphHeight = Math.max(240, chartHeight - graphTop - graphBottom);
@@ -997,7 +1186,7 @@ return {
       bottom: 50,
       roam: true,
       draggable: false,
-      scaleLimit: { min: 0.55, max: 4 },
+      scaleLimit: { min: 0.65, max: 6 },
       data: nodes,
       links,
       categories: [
@@ -1012,17 +1201,20 @@ return {
         position: "bottom",
         distance: 7,
         color: textColor,
-        fontSize: 12,
+        fontSize: 11,
         formatter: (params) => {
           const node = params.data;
-          if (node.hostname && node.ip) {
-            return `${node.ip}\n${node.displayName}`;
+          if (node.aggregateExternal) {
+            return `Other external\n+${node.hiddenCount}`;
           }
-          return node.displayName || node.ip;
+          if (node.host) {
+            return node.displayName;
+          }
+          return node.ip || node.displayName;
         },
       },
       edgeLabel: {
-        show: true,
+        show: false,
         color: mutedColor,
         fontSize: 10,
         backgroundColor: panelColor,
@@ -1034,6 +1226,8 @@ return {
       emphasis: {
         focus: "adjacency",
         lineStyle: { opacity: 1, width: 4 },
+        label: { show: true },
+        edgeLabel: { show: true },
       },
     },
   ],

@@ -220,7 +220,9 @@ tiers:
 
 Hovering a host displays OS, memory, disks, interfaces, and listeners. Hovering
 an arrow displays protocol, port, processes, traffic, and the selected gateway
-when one is known.
+when one is known. The overview keeps the most significant unmanaged external
+endpoints visible and groups the remainder; use the mouse wheel to zoom and
+drag the map to pan.
 
 ## Upgrade
 

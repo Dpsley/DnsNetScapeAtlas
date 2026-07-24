@@ -168,6 +168,50 @@ assert(inferredTooltip.includes("Inferred multi-host path") && inferredTooltip.i
 const hostTooltip = option.tooltip.formatter({ dataType: "node", data: graph.data.find((node) => node.id === "host:edge-agent-01") });
 assert(hostTooltip.includes("Debian GNU/Linux") && hostTooltip.includes("Open ports") && hostTooltip.includes("eth0") && hostTooltip.includes("MTU 1500") && hostTooltip.includes("Disks"), "host tooltip is missing collected parameters");
 
+const noisyFlows = Array.from({ length: 40 }, (_, index) => flow({
+  observer: "edge-agent-01",
+  source_host: `ip:198.51.100.${100 + index}`,
+  source_ip: `198.51.100.${100 + index}`,
+  source_zone: "external",
+  source_subnet: "",
+  source_process: "unknown",
+  target_host: "edge-agent-01",
+  target_ip: "10.42.1.61",
+  target_process: "nginx",
+  target_port: "443",
+  Value: index + 1,
+}));
+const noisyTransmit = noisyFlows.map((row, index) => ({ ...row, Value: (index + 1) * 10_000 }));
+const noisyContext = {
+  ...context,
+  panel: {
+    ...context.panel,
+    data: {
+      series: [
+        frame("A", [...flows, ...noisyFlows]), frame("B", [...transmit, ...noisyTransmit]),
+        frame("C", hosts), frame("D", systems), frame("E", memoryTotal), frame("F", memoryAvailable),
+        frame("G", diskTotal), frame("H", diskAvailable), frame("I", interfaces), frame("J", listeners),
+        frame("K", inferredPaths), frame("L", inferredTransmit),
+      ],
+    },
+  },
+};
+const noisyOption = new Function("context", panel.options.getOption)(noisyContext);
+const noisyGraph = noisyOption.series[0];
+const noisyExternal = noisyGraph.data.filter((node) => node.tier === "unmanaged-external");
+const externalAggregate = noisyExternal.find((node) => node.aggregateExternal);
+assert(noisyExternal.filter((node) => !node.aggregateExternal).length <= 12, "too many unmanaged external nodes are visible");
+assert(externalAggregate && externalAggregate.hiddenCount === 29, "hidden external endpoints were not aggregated");
+assert(
+  noisyExternal.filter((node) => !node.aggregateExternal).every((node) => node.label?.show === false),
+  `external endpoint labels must be hover-only: ${JSON.stringify(noisyExternal.map((node) => ({ id: node.id, label: node.label })))}`
+);
+assert(externalAggregate.label.show === true, "external aggregate label must stay visible");
+assert(noisyGraph.links.filter((link) => link.source === externalAggregate.id || link.target === externalAggregate.id).length === 1, "hidden external arrows were not grouped");
+assert(noisyGraph.edgeLabel.show === false && noisyGraph.emphasis.edgeLabel.show === true, "edge labels must be hover-only");
+assert(noisyGraph.roam === true && noisyGraph.scaleLimit.max >= 6, "network map zoom is not enabled");
+assert(noisyGraph.label.formatter({ data: noisyGraph.data.find((node) => node.id === "host:edge-agent-01") }) === "edge-agent-01", "agent labels must stay compact");
+
 assert(option.legend.data.join("|") === "Internal|External|Mixed", "legend must expose only the three supported zones");
 assert(option.graphic.some((item) => item.type === "line"), "network split divider is missing");
 assert(panel.targets[0].expr.includes("gateway_ip") && panel.targets[0].expr.includes("source_company_public") && panel.targets[10].expr.includes("inferred_path"), "dashboard queries omit route or company network data");

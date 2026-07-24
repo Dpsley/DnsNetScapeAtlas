@@ -199,15 +199,19 @@ const noisyContext = {
 const noisyOption = new Function("context", panel.options.getOption)(noisyContext);
 const noisyGraph = noisyOption.series[0];
 const noisyExternal = noisyGraph.data.filter((node) => node.tier === "unmanaged-external");
-const externalAggregate = noisyExternal.find((node) => node.aggregateExternal);
-assert(noisyExternal.filter((node) => !node.aggregateExternal).length <= 12, "too many unmanaged external nodes are visible");
-assert(externalAggregate && externalAggregate.hiddenCount === 29, "hidden external endpoints were not aggregated");
+assert(noisyExternal.length === 41, `expected all 41 unmanaged external nodes, got ${noisyExternal.length}`);
+assert(!noisyExternal.some((node) => node.aggregateExternal), "external endpoints must not be aggregated");
 assert(
-  noisyExternal.filter((node) => !node.aggregateExternal).every((node) => node.label?.show === false),
+  noisyExternal.every((node) => node.label?.show === false),
   `external endpoint labels must be hover-only: ${JSON.stringify(noisyExternal.map((node) => ({ id: node.id, label: node.label })))}`
 );
-assert(externalAggregate.label.show === true, "external aggregate label must stay visible");
-assert(noisyGraph.links.filter((link) => link.source === externalAggregate.id || link.target === externalAggregate.id).length === 1, "hidden external arrows were not grouped");
+assert(new Set(noisyExternal.map((node) => `${node.x}|${node.y}`)).size === 41, "external endpoints overlap at identical positions");
+assert(new Set(noisyExternal.map((node) => node.y)).size > 1, "external endpoints were not split across rows");
+assert(noisyExternal.every((node) => Number.isFinite(node.x) && Number.isFinite(node.y)), "external endpoint coordinates are invalid");
+assert(
+  noisyGraph.links.filter((link) => noisyExternal.some((node) => node.id === link.source || node.id === link.target)).length >= 41,
+  "external arrows were dropped"
+);
 assert(noisyGraph.edgeLabel.show === false && noisyGraph.emphasis.edgeLabel.show === true, "edge labels must be hover-only");
 assert(noisyGraph.roam === true && noisyGraph.scaleLimit.max >= 6, "network map zoom is not enabled");
 assert(noisyGraph.label.formatter({ data: noisyGraph.data.find((node) => node.id === "host:edge-agent-01") }) === "edge-agent-01", "agent labels must stay compact");

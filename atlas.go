@@ -2048,52 +2048,36 @@ func keepSocket(cfg CompiledConfig, sock SocketRow) bool {
 	}
 }
 
-func shouldCaptureSocket(cfg CompiledConfig, sock SocketRow, listeners map[string]Listener) bool {
+func shouldCaptureSocket(cfg CompiledConfig, sock SocketRow, _ map[string]Listener) bool {
 	if !keepSocket(cfg, sock) {
 		return false
-	}
-	if len(cfg.companyPublicNets) == 0 {
-		return true
-	}
-	hostZone := fallbackZone(cfg.hostZone, normalizeConfiguredZone(cfg.Zone))
-	if hostZone != "external" && hostZone != "mixed" {
-		return true
-	}
-	protocol := normalizeProtocol(sock.Protocol)
-	if protocol == "" {
-		protocol = "tcp"
-	}
-	if _, inbound := listeners[listenerKey(protocol, sock.LocalPort)]; inbound {
-		return true
 	}
 	if classifyIP(cfg.localNets, sock.RemoteIP) != "external" {
 		return true
 	}
-	return isCompanyPublicIP(cfg, sock.RemoteIP)
+	return isManagedExternalIP(cfg, sock.RemoteIP)
 }
 
 func pruneSuppressedFlows(cfg CompiledConfig, flows map[string]*FlowRecord) {
 	for key, flow := range flows {
-		if flow == nil || !shouldSuppressHostingOutboundFlow(cfg, *flow) {
+		if flow == nil || !shouldSuppressUnmanagedExternalFlow(cfg, *flow) {
 			continue
 		}
 		delete(flows, key)
 	}
 }
 
-func shouldSuppressHostingOutboundFlow(cfg CompiledConfig, flow FlowRecord) bool {
-	if len(cfg.companyPublicNets) == 0 {
-		return false
+func shouldSuppressUnmanagedExternalFlow(cfg CompiledConfig, flow FlowRecord) bool {
+	if flow.SourceID != cfg.HostID &&
+		flow.SourceZone == "external" &&
+		!flow.SourceCompanyPublic &&
+		!isManagedExternalIP(cfg, flow.SourceIP) {
+		return true
 	}
-	hostZone := fallbackZone(cfg.hostZone, normalizeConfiguredZone(cfg.Zone))
-	if hostZone != "external" && hostZone != "mixed" {
-		return false
-	}
-	localSource := flow.SourceLocal || flow.SourceID == cfg.HostID
-	if !localSource || flow.TargetZone != "external" {
-		return false
-	}
-	return !flow.TargetCompanyPublic && !isCompanyPublicIP(cfg, flow.TargetIP)
+	return flow.TargetID != cfg.HostID &&
+		flow.TargetZone == "external" &&
+		!flow.TargetCompanyPublic &&
+		!isManagedExternalIP(cfg, flow.TargetIP)
 }
 
 type addressResolver interface {
@@ -2842,6 +2826,18 @@ func isCompanyPublicNetwork(name string) bool {
 
 func isCompanyPublicIP(cfg CompiledConfig, ipText string) bool {
 	return inAnyNet(cfg.companyPublicNets, ipText)
+}
+
+func isManagedExternalIP(cfg CompiledConfig, ipText string) bool {
+	ip := normalizeIP(ipText)
+	if ip == "" {
+		return false
+	}
+	if isCompanyPublicIP(cfg, ip) {
+		return true
+	}
+	_, known := cfg.knownByIP[ip]
+	return known
 }
 
 func classifyIP(localNets []NamedNet, ipText string) string {

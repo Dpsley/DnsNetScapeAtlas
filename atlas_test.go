@@ -376,31 +376,42 @@ func TestGatewayObservationsAssociateGatewayWithInterfaceAndDestinationSubnets(t
 	}
 }
 
-func TestHostingOutboundSkipsUnmanagedExternalTraffic(t *testing.T) {
+func TestOutboundSkipsUnmanagedExternalTraffic(t *testing.T) {
 	company, err := parseNamedCIDR("company-public", "203.0.113.54/32")
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := CompiledConfig{
-		Config:            Config{HostID: "hosting", HostName: "hosting", Zone: "external", FlowFilter: FlowFilterConfig{Mode: "all"}},
+		Config:            Config{HostID: "agent", HostName: "agent", Zone: "internal", FlowFilter: FlowFilterConfig{Mode: "all"}},
 		companyPublicNets: []NamedNet{company},
+		knownByIP: map[string]KnownHost{
+			"198.51.100.80": {ID: "external-agent", Name: "external-agent", IPs: []string{"198.51.100.80"}},
+		},
 	}
 	if shouldCaptureSocket(cfg, SocketRow{Protocol: "tcp", LocalIP: "203.0.113.5", LocalPort: 40000, RemoteIP: "8.8.8.8", RemotePort: 443}, nil) {
-		t.Fatal("hosting outbound connection to unmanaged external IP was retained")
+		t.Fatal("outbound connection to unmanaged external IP was retained")
 	}
 	if !shouldCaptureSocket(cfg, SocketRow{Protocol: "tcp", LocalIP: "203.0.113.5", LocalPort: 40000, RemoteIP: "203.0.113.54", RemotePort: 443}, nil) {
-		t.Fatal("hosting outbound connection to company public IP was filtered")
+		t.Fatal("outbound connection to company public IP was filtered")
+	}
+	if !shouldCaptureSocket(cfg, SocketRow{Protocol: "tcp", LocalIP: "203.0.113.5", LocalPort: 40000, RemoteIP: "198.51.100.80", RemotePort: 443}, nil) {
+		t.Fatal("outbound connection to known external agent was filtered")
 	}
 	listeners := map[string]Listener{"tcp/443": {Protocol: "tcp", Port: 443}}
-	if !shouldCaptureSocket(cfg, SocketRow{Protocol: "tcp", LocalIP: "203.0.113.5", LocalPort: 443, RemoteIP: "8.8.8.8", RemotePort: 40000}, listeners) {
-		t.Fatal("hosting inbound connection from unmanaged external IP was filtered")
+	if shouldCaptureSocket(cfg, SocketRow{Protocol: "tcp", LocalIP: "203.0.113.5", LocalPort: 443, RemoteIP: "8.8.8.8", RemotePort: 40000}, listeners) {
+		t.Fatal("inbound connection from unmanaged external IP was retained")
+	}
+	if !shouldCaptureSocket(cfg, SocketRow{Protocol: "tcp", LocalIP: "203.0.113.5", LocalPort: 443, RemoteIP: "198.51.100.80", RemotePort: 40000}, listeners) {
+		t.Fatal("inbound connection from known external agent was filtered")
 	}
 	flows := map[string]*FlowRecord{
 		"old-unmanaged": {SourceID: cfg.HostID, TargetIP: "8.8.8.8", TargetZone: "external"},
 		"company":       {SourceID: cfg.HostID, TargetIP: "203.0.113.54", TargetZone: "external"},
+		"agent":         {SourceID: cfg.HostID, TargetIP: "198.51.100.80", TargetZone: "external"},
+		"inbound":       {SourceID: "ip:8.8.8.8", SourceIP: "8.8.8.8", SourceZone: "external", TargetID: cfg.HostID, TargetIP: "10.42.1.42", TargetZone: "internal"},
 	}
 	pruneSuppressedFlows(cfg, flows)
-	if flows["old-unmanaged"] != nil || flows["company"] == nil {
+	if flows["old-unmanaged"] != nil || flows["inbound"] != nil || flows["company"] == nil || flows["agent"] == nil {
 		t.Fatalf("unexpected retained flows: %#v", flows)
 	}
 }
@@ -602,7 +613,7 @@ func TestInferPathsMatchesInboundAndOutboundSocketOwner(t *testing.T) {
 	sockets := []SocketRow{
 		{
 			Protocol: "tcp", State: "ESTAB", LocalIP: "10.42.1.61", LocalPort: 443,
-			RemoteIP: "203.0.113.10", RemotePort: 51000, ProcessName: "nginx", PID: 42, RxBPS: 9000,
+			RemoteIP: "198.51.100.45", RemotePort: 51000, ProcessName: "nginx", PID: 42, RxBPS: 9000,
 		},
 		{
 			Protocol: "tcp", State: "ESTAB", LocalIP: "10.42.1.61", LocalPort: 51001,
@@ -618,7 +629,7 @@ func TestInferPathsMatchesInboundAndOutboundSocketOwner(t *testing.T) {
 		t.Fatalf("got %d inferred paths, want 1: %#v", len(paths), paths)
 	}
 	for _, path := range paths {
-		if path.SourceIP != "203.0.113.10" || path.ViaID != "proxy-1" || path.TargetIP != "10.0.0.20" {
+		if path.SourceIP != "198.51.100.45" || path.ViaID != "proxy-1" || path.TargetIP != "10.0.0.20" {
 			t.Fatalf("unexpected inferred path: %#v", path)
 		}
 		if path.MatchConfidence != "same_pid" || path.ProcessName != "nginx" || path.TxBPS != 8000 {

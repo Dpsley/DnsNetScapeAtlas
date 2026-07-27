@@ -286,11 +286,17 @@ assert(ag.parentGateway === "ip:10.42.1.1", `agent was not placed behind its sub
 assert(db.parentGateway === "ip:10.42.2.1", `database was not placed behind its routed gateway: ${db.parentGateway}`);
 const firstGateway = graph.data.find((node) => node.id === "ip:10.42.1.1");
 const positionedGateways = graph.data.filter((node) => node.isGateway);
+const positionedCyanNodes = graph.data.filter((node) => node.role === "behind-gateway");
+const gatewayRowY = positionedGateways[0].y;
 assert(
   new Set(positionedGateways.map((gateway) => gateway.y)).size === 1 &&
     new Set(positionedGateways.map((gateway) => gateway.x)).size === positionedGateways.length &&
     positionedGateways.every((gateway) => gateway.symbolSize === 36),
   "blue gateways must form one horizontal row"
+);
+assert(
+  positionedCyanNodes.every((node) => node.y >= gatewayRowY + 400),
+  "cyan nodes must form a visibly separate level below every blue gateway"
 );
 assert(firstGateway.y < ag.y && firstGateway.label.formatter.includes("10.42.1.0/24"), "gateway row was not labelled above cyan subnet columns");
 const routedUnknown = graph.data.find((node) => node.ip === "10.50.3.44");
@@ -313,6 +319,55 @@ assert(
   Math.abs(layoutWidth / layoutHeight - renderedAspect) < 0.01 &&
     graph.data.every((node) => !Array.isArray(node.symbolSize)),
   "graph coordinates can non-uniformly squash circular node symbols"
+);
+
+const cgnatChart = chartMock();
+const cgnatContext = {
+  panel: {
+    chart: cgnatChart,
+    data: {
+      series: [
+        frame("C", [{
+          ip: "100.100.1.20",
+          host: "cgnat-agent.test",
+          zone: "external",
+          interface: "Ethernet",
+          cidr: "100.100.1.20/24",
+          subnet: "",
+          company_public: "false",
+          Value: 1,
+        }]),
+        frame("M", [{
+          observer: "cgnat-agent.test",
+          gateway_host: "100.100.1.1",
+          gateway_ip: "100.100.1.1",
+          gateway_zone: "external",
+          gateway_subnet: "100.100.1.0/24",
+          gateway_interface: "Ethernet",
+          destination_subnet: "0.0.0.0/0",
+          route_metric: "10",
+          Value: 1,
+        }]),
+        frame("N", [{
+          host: "cgnat-agent.test",
+          host_id: "cgnat-pc",
+          zone: "external",
+          Value: 1,
+        }]),
+      ],
+    },
+  },
+  grafana: { theme: { isDark: true } },
+};
+const cgnatGraph = new Function("context", panel.options.getOption)(cgnatContext).series[0];
+const cgnatAgent = cgnatGraph.data.find((node) => node.id === "host:cgnat-agent.test");
+const cgnatGateway = cgnatGraph.data.find((node) => node.id === "ip:100.100.1.1");
+assert(
+  cgnatAgent.zone === "internal" &&
+    cgnatAgent.role === "behind-gateway" &&
+    cgnatAgent.parentGateway === cgnatGateway.id &&
+    cgnatAgent.y > cgnatGateway.y,
+  `CGNAT workstation was not placed below its gateway: ${JSON.stringify(cgnatAgent)}`
 );
 
 const agToCore = directLinks.find((link) => link.source === "host:api.example.test" && link.target === "host:edge-agent-01");
@@ -438,6 +493,37 @@ assert(
 assert(chart.updates.length === 0, "cyan-node hover performed an expensive full setOption update");
 chart.zrHandlers.globalout();
 assert(chart.actions.some((action) => action.type === "downplay"), "cyan-node route highlight was not cleared after leaving the chart");
+
+chart.actions.length = 0;
+chart.handlers.mouseover({ dataType: "node", data: db });
+const targetRouteAction = chart.actions.find((action) =>
+  action.type === "highlight" && action.batch?.[0]?.dataType === "edge"
+);
+const targetRouteLinkIDs = (targetRouteAction?.batch ?? [])
+  .map((item) => graph.links[item.dataIndex].id);
+assert(
+  targetRouteLinkIDs.includes("direct:host:edge-agent-01:ip:10.42.2.1") &&
+    targetRouteLinkIDs.includes("direct:ip:10.42.2.1:host:db-01"),
+  "target-node hover starts at the gateway instead of revealing the real upstream source"
+);
+const targetRouteNodeAction = chart.actions.find((action) =>
+  action.type === "highlight" && action.batch?.[0]?.dataType === "node"
+);
+const targetRouteNodeIDs = (targetRouteNodeAction?.batch ?? [])
+  .map((item) => graph.data[item.dataIndex].id);
+assert(
+  targetRouteNodeIDs.includes("host:edge-agent-01") &&
+    targetRouteNodeIDs.includes("ip:10.42.2.1") &&
+    targetRouteNodeIDs.includes("host:db-01"),
+  "target-node hover does not identify source, gateway, and destination nodes"
+);
+assert(
+  db.emphasis.focus.edge
+    .map((index) => graph.links[index].id)
+    .includes("direct:host:edge-agent-01:ip:10.42.2.1"),
+  "target node does not carry its complete upstream route focus"
+);
+chart.zrHandlers.globalout();
 
 chart.actions.length = 0;
 chart.handlers.mouseover({
@@ -684,6 +770,28 @@ assert(option.legend.data.join("|") === "Unknown external|External agent|Company
 assert(!option.graphic.some((item) => item.type === "line"), "tier divider lines must be removed");
 assert(!option.graphic.some((item) => /UNMANAGED|EXTERNAL AGENTS|COMPANY EXTERNAL|GATEWAYS AND SUBNETS/.test(item.style?.text ?? "")), "tier captions must be removed");
 assert(panel.targets[0].expr.includes("gateway_ip") && panel.targets[0].expr.includes("source_company_public") && panel.targets[10].expr.includes("inferred_path") && panel.targets[12].expr.includes("gateway_info") && panel.targets[13].expr.includes("agent_info"), "dashboard queries omit route, company network, or host identity data");
+const targetsByRef = new Map(panel.targets.map((target) => [target.refId, target]));
+assert(
+  ["C", "D", "E", "F", "G", "H", "I", "J", "N"].every((refId) =>
+    targetsByRef.get(refId).expr.includes('host=~"${host:pipe}"')
+  ) &&
+    targetsByRef.get("M").expr.includes('observer=~"${host:pipe}"'),
+  "selected Host filter does not remove unrelated agents and gateways from the map"
+);
+const freshAgentsPanel = dashboard.panels.find((candidate) => candidate.id === 1);
+const interfacePanel = dashboard.panels.find((candidate) => candidate.id === 8);
+const listenerPanel = dashboard.panels.find((candidate) => candidate.id === 9);
+assert(
+  freshAgentsPanel.targets[0].expr.includes("< 3900") &&
+    interfacePanel.targets[0].expr.includes('host=~"${host:pipe}"') &&
+    listenerPanel.targets[0].expr.includes('host=~"${host:pipe}"') &&
+    dashboard.panels.every((dashboardPanel) =>
+      (dashboardPanel.targets ?? []).every((target) =>
+        !target.expr?.includes("${host:regex}")
+      )
+    ),
+  "hourly freshness or host filtering is inconsistent outside the map"
+);
 
 const repeatedGraph = new Function("context", panel.options.getOption)(context).series[0];
 assert(

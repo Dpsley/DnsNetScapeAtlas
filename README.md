@@ -138,15 +138,17 @@ and must be replaced before use.
 Empty `host_id` and `host_name` enable automatic host identity. An explicit
 `host_name` takes precedence over reverse DNS.
 
-`networks.company-public` identifies managed public CIDRs. On hosts whose zone
-is `external` or `mixed`, outbound flow records to unmanaged public addresses are
-suppressed; inbound public traffic and private-network traffic are retained. An
-empty list disables this extra suppression.
+`networks.company-public` identifies managed public CIDRs. Every agent suppresses
+flow records in either direction for unmanaged public peers. Private-network
+traffic is retained. An external address is managed only when it is inside
+`networks.company-public` or explicitly listed in `known_hosts`.
 
 The agent persists discovered private subnets in `local_subnets`. Set
 `auto_discover_local_subnets` to `false` when subnets must be managed manually.
 
-Use `known_hosts` only to name NAT addresses or hosts that do not run Atlas.
+Use `known_hosts` to name NAT addresses and to retain external peers known to run
+Atlas. Agents cannot discover the fleet-wide external-IP registry by themselves,
+so external Atlas addresses outside `company-public` must be listed here.
 
 Automatic pushes are never attempted more often than once per hour. Each host
 gets a stable minute inside `metrics_jitter_minutes`, which spreads fleet
@@ -166,8 +168,8 @@ Values of `metrics_interval_seconds` below `3600` are clamped to `3600`.
    be collected. The `peer`, `remote`, and `either` modes require at least one
    included CIDR.
 5. Add every managed public address or CIDR to `networks.company-public`.
-   This lets hosting and mixed hosts suppress irrelevant outbound Internet
-   connections while retaining links to managed public endpoints.
+   Add external Atlas peers outside those CIDRs to `known_hosts`. This suppresses
+   irrelevant outbound Internet connections while retaining managed endpoints.
 6. Keep `auto_discover_local_subnets: true` to let each host persist its private
    networks in `local_subnets`. Set it to `false` and fill `local_subnets` when
    the allowed internal networks must be controlled centrally.

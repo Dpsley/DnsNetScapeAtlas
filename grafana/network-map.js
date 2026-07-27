@@ -108,6 +108,7 @@ function isInternalIP(ip) {
     return parts[0] === 10 ||
       (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
       (parts[0] === 192 && parts[1] === 168) ||
+      (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) ||
       (parts[0] === 169 && parts[1] === 254);
   }
   const lower = ip.toLowerCase();
@@ -120,11 +121,11 @@ function normalizeZone(value, ip = "") {
   if (zone === "internal" || zone === "corporate" || zone === "private") {
     return "internal";
   }
-  if (zone === "mixed") {
-    return "mixed";
-  }
   if (zone === "external" || zone === "company_public" || zone === "public") {
-    return "external";
+    return isInternalIP(ip) ? "internal" : "external";
+  }
+  if (zone === "mixed") {
+    return isInternalIP(ip) ? "internal" : "mixed";
   }
   return isInternalIP(ip) ? "internal" : "external";
 }
@@ -1165,7 +1166,7 @@ for (const node of internalNodes) {
 }
 
 const GATEWAY_LEVEL_Y = 300;
-const LOCAL_SUBNET_LEVEL_Y = 520;
+const LOCAL_SUBNET_LEVEL_Y = 720;
 const LOCAL_MEMBER_COLUMN_SPACING = 110;
 const LOCAL_MEMBER_ROW_SPACING = 100;
 const LOCAL_SUBNET_HORIZONTAL_GAP = 70;
@@ -1506,6 +1507,7 @@ function installRouteHoverHighlight(chart) {
   const nodeIndexByID = new Map(nodes.map((node, index) => [node.id, index]));
   const linkIndexByID = new Map(links.map((link, index) => [link.id, index]));
   const routeEdgeIndexesByOrigin = new Map();
+  const routeOriginsByNode = new Map();
   const adjacentEdgeIndexesByNode = new Map();
   links.forEach((link, index) => {
     for (const origin of link.routeOrigins ?? []) {
@@ -1517,8 +1519,27 @@ function installRouteHoverHighlight(chart) {
       const indexes = adjacentEdgeIndexesByNode.get(nodeID) ?? [];
       indexes.push(index);
       adjacentEdgeIndexesByNode.set(nodeID, indexes);
+      if (link.kind !== "topology") {
+        const origins = routeOriginsByNode.get(nodeID) ?? new Set();
+        for (const origin of link.routeOrigins ?? []) {
+          origins.add(origin);
+        }
+        routeOriginsByNode.set(nodeID, origins);
+      }
     }
   });
+
+  const completeRouteEdgeIndexesForNode = (nodeID) => {
+    const routeOrigins = routeOriginsByNode.get(nodeID) ?? new Set();
+    if (routeOrigins.size > 0) {
+      return [...new Set(
+        [...routeOrigins].flatMap((origin) =>
+          routeEdgeIndexesByOrigin.get(origin) ?? []
+        )
+      )];
+    }
+    return adjacentEdgeIndexesByNode.get(nodeID) ?? [];
+  };
 
   const focusForEdgeIndexes = (edgeIndexes, extraNodeIDs = []) => {
     const focusedNodeIDs = new Set(extraNodeIDs);
@@ -1535,10 +1556,7 @@ function installRouteHoverHighlight(chart) {
   };
 
   nodes.forEach((node) => {
-    const routeIndexes = routeEdgeIndexesByOrigin.get(node.id) ?? [];
-    const edgeIndexes = routeIndexes.length > 0
-      ? routeIndexes
-      : adjacentEdgeIndexesByNode.get(node.id) ?? [];
+    const edgeIndexes = completeRouteEdgeIndexesForNode(node.id);
     node.emphasis = {
       focus: focusForEdgeIndexes(edgeIndexes, [node.id]),
       blurScope: "series",
@@ -1642,10 +1660,7 @@ function installRouteHoverHighlight(chart) {
 
   const highlightNode = (hoveredNode) => {
     const nodeID = hoveredNode.id;
-    const originatedRouteEdges = routeEdgeIndexesByOrigin.get(nodeID) ?? [];
-    const edgeIndexes = originatedRouteEdges.length > 0
-      ? originatedRouteEdges
-      : adjacentEdgeIndexesByNode.get(nodeID) ?? [];
+    const edgeIndexes = completeRouteEdgeIndexesForNode(nodeID);
     highlightEdges(edgeIndexes, `node:${nodeID}`, [nodeID]);
   };
 

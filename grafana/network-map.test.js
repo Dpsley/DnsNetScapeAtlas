@@ -2,7 +2,8 @@ const fs = require("fs");
 
 const dashboard = JSON.parse(fs.readFileSync("grafana/dnsnetscapeatlas-dashboard.json", "utf8"));
 const panel = dashboard.panels.find((candidate) => candidate.id === 5);
-const source = fs.readFileSync("grafana/network-map.js", "utf8").trimEnd();
+const normalizeNewlines = (value) => value.replace(/\r\n?/g, "\n");
+const source = normalizeNewlines(fs.readFileSync("grafana/network-map.js", "utf8")).trimEnd();
 
 function assert(condition, message) {
   if (!condition) {
@@ -218,7 +219,10 @@ const context = {
 };
 
 assert(panel.type === "volkovlabs-echarts-panel", "network map must use Business Charts");
-assert(panel.options.getOption.trimEnd() === source, "embedded Charts Function differs from network-map.js");
+assert(
+  normalizeNewlines(panel.options.getOption).trimEnd() === source,
+  "embedded Charts Function differs from network-map.js"
+);
 
 const option = new Function("context", panel.options.getOption)(context);
 const graph = option.series[0];

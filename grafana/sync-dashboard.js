@@ -6,6 +6,10 @@ const mapPath = path.join(__dirname, "network-map.js");
 const dashboard = JSON.parse(fs.readFileSync(dashboardPath, "utf8"));
 const panel = dashboard.panels.find((candidate) => candidate.id === 5);
 
+function normalizeNewlines(value) {
+  return value.replace(/\r\n?/g, "\n");
+}
+
 if (!panel) {
   throw new Error("Network map panel (id=5) was not found");
 }
@@ -36,7 +40,7 @@ const pathFilter = '{observer=~"${host:regex}",ingress_protocol=~"${protocol:reg
 const recentPaths = `(time() - max by (observer, path_id) (dnsnetscapeatlas_inferred_path_last_seen_timestamp_seconds${pathFilter})) < 3600`;
 
 panel.description = "Compact topology map grouped by CIDR. Flows missing gateway labels fall back to gateway_info; Internet traffic is shown through the gateway and company external address to its final endpoint. Hover a cyan node to highlight every segment of every route it originated and reveal the final IP. Agent labels use the local host_id.";
-panel.options.getOption = fs.readFileSync(mapPath, "utf8").trimEnd();
+panel.options.getOption = normalizeNewlines(fs.readFileSync(mapPath, "utf8")).trimEnd();
 panel.targets = [
   target("A", `max by (${flowLabels}) (dnsnetscapeatlas_flow_active_connections${flowFilter})`),
   target("B", `max by (${flowLabels}) (dnsnetscapeatlas_flow_transmit_bits_per_second${flowFilter})`),

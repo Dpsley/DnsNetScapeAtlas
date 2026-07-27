@@ -18,8 +18,11 @@ Business Charts.
 - Bounded reverse-DNS resolution and a daily JSON flow cache.
 - Automatic private-subnet discovery.
 - Optional process-correlated multi-hop path inference.
-- Gateway-aware private routes: an observed connection can be shown as
+- Agentless gateway discovery from Linux and Windows route tables.
+- Gateway-aware routes: an observed connection can be shown as
   `source -> gateway -> target`.
+- Hourly automatic metric pushes distributed across a stable random minute
+  window per agent.
 - Prometheus text metrics over HTTP, plus a ready-to-import Grafana dashboard.
 - Debian packages for `amd64` and `arm64`, and a Windows `amd64` ZIP package.
 
@@ -81,6 +84,11 @@ The installer creates the `DnsNetScapeAtlas` Scheduled Task, running as
 `LocalSystem` at system startup. Run `uninstall-agent.ps1` to remove the task
 while preserving the installation directory and state.
 
+The Windows installer validates `metrics_url` before making changes. A new
+installation copies the files to
+`C:\Program Files\DnsNetScapeAtlas`; an upgrade preserves the configuration
+already stored there.
+
 ## Configuration
 
 Generate a starting configuration with:
@@ -103,7 +111,8 @@ and must be replaced before use.
   "metrics_url": "https://metrics.example.net/push-metrics",
   "metrics_service": "",
   "metrics_auth_token": "",
-  "metrics_interval_seconds": 30,
+  "metrics_interval_seconds": 3600,
+  "metrics_jitter_minutes": 60,
   "interval_seconds": 5,
   "reverse_dns": {
     "enabled": true,
@@ -139,6 +148,11 @@ The agent persists discovered private subnets in `local_subnets`. Set
 
 Use `known_hosts` only to name NAT addresses or hosts that do not run Atlas.
 
+Automatic pushes are never attempted more often than once per hour. Each host
+gets a stable minute inside `metrics_jitter_minutes`, which spreads fleet
+traffic across the hour and survives agent restarts through the state file.
+Values of `metrics_interval_seconds` below `3600` are clamped to `3600`.
+
 ### Configure an installation
 
 1. Set `metrics_url` to the HTTPS endpoint of the metrics collector. The
@@ -173,6 +187,10 @@ sudo systemctl restart dnsnetscapeatlas.service
 ./atlas run
 ```
 
+`collect -send` is the manual full-snapshot path. It sends host inventory,
+interfaces, listeners, gateways, flows, and inferred paths immediately without
+changing the automatic hourly schedule.
+
 Provide the optional bearer token through an environment variable instead of
 shell history or source control:
 
@@ -187,6 +205,7 @@ All metric names use the `dnsnetscapeatlas_` prefix. Main families include:
 
 - `agent_info`, `host_ip_info`, and `snapshot_timestamp_seconds`.
 - `network_interface_info` and `network_interface_address_info`.
+- `gateway_info`, populated from each agent's local route table.
 - `host_system_info`, memory, and disk metrics.
 - `listener_info` and flow metrics.
 - `inferred_path_*` metrics for process-correlated paths.
@@ -195,6 +214,7 @@ Start validation with:
 
 ```promql
 dnsnetscapeatlas_agent_info
+dnsnetscapeatlas_gateway_info
 dnsnetscapeatlas_listener_info
 dnsnetscapeatlas_flow_active_connections
 time() - dnsnetscapeatlas_snapshot_timestamp_seconds
@@ -213,16 +233,33 @@ sudo systemctl restart grafana-server
 The map uses stable fixed coordinates and organizes nodes into four vertical
 tiers:
 
-1. Unmanaged external endpoints without an agent.
-2. Hosting agents.
-3. Agents on managed public addresses.
-4. Local networks, grouped by discovered subnet.
+1. Unknown external endpoints in red.
+2. External endpoints with an agent in yellow.
+3. Managed company external addresses in green.
+4. Agentless gateways as blue diamonds inside the compact local-subnet grid.
+   Each attached or routed CIDR remains a separate cyan-shaded group, connected
+   to its gateway with a faint dashed topology link.
 
 Hovering a host displays OS, memory, disks, interfaces, and listeners. Hovering
-an arrow displays protocol, port, processes, traffic, and the selected gateway
-when one is known. The overview arranges unmanaged external endpoints in a
-compact multi-row grid; use the mouse wheel to zoom and drag the map to pan.
-Every discovered endpoint remains available on the map.
+an arrow displays the complete route to its final address in addition to
+protocol, port, processes, traffic, and the selected gateway. Hovering a cyan
+node highlights every observed route that originated from it, including all
+segments after the gateway, and reveals the final external IP labels. The
+overview arranges unmanaged external endpoints in a compact multi-row grid; use
+the mouse wheel to zoom and drag the map to pan.
+Every discovered endpoint remains available on the map. Dashed topology links
+show subnet placement learned from route tables even when the gateway itself
+cannot run Atlas.
+
+Agent nodes use the locally configured `host.id` as their visible name. The
+reverse-DNS `host.name` remains available in the tooltip. If an old record only
+contains the generic `private` subnet value and no matching route CIDR exists,
+the map uses the endpoint's IPv4 `/24` as a visual grouping fallback.
+
+For retained flow records created before gateway labels were available, the map
+falls back to `gateway_info` using the source or destination CIDR. When the
+selected data contains exactly one company external address, Atlas displays
+Internet traffic as `server -> gateway -> company external -> Internet`.
 
 ## Upgrade
 

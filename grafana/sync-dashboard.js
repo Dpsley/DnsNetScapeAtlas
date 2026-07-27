@@ -35,7 +35,7 @@ const flowFilter = '{observer=~"${host:regex}",protocol=~"${protocol:regex}"}';
 const pathFilter = '{observer=~"${host:regex}",ingress_protocol=~"${protocol:regex}",egress_protocol=~"${protocol:regex}"}';
 const recentPaths = `(time() - max by (observer, path_id) (dnsnetscapeatlas_inferred_path_last_seen_timestamp_seconds${pathFilter})) < 3600`;
 
-panel.description = "Fixed four-tier host map: unmanaged external endpoints, hosting agents, company public agents, then subnet-clustered local networks. Direct traffic is grouped by direction; routed private flows include their selected gateway as two segments.";
+panel.description = "Compact topology map grouped by CIDR. Flows missing gateway labels fall back to gateway_info; Internet traffic is shown through the gateway and company external address to its final endpoint. Hover a cyan node to highlight every segment of every route it originated and reveal the final IP. Agent labels use the local host_id.";
 panel.options.getOption = fs.readFileSync(mapPath, "utf8").trimEnd();
 panel.targets = [
   target("A", `max by (${flowLabels}) (dnsnetscapeatlas_flow_active_connections${flowFilter})`),
@@ -50,6 +50,8 @@ panel.targets = [
   target("J", "max by (host, bind_ip, port, process, protocol) (dnsnetscapeatlas_listener_info)"),
   target("K", `max by (${pathLabels}) (dnsnetscapeatlas_inferred_path_active_connections${pathFilter}) and on (observer, path_id) (${recentPaths})`),
   target("L", `max by (${pathLabels}) (dnsnetscapeatlas_inferred_path_transmit_bits_per_second${pathFilter}) and on (observer, path_id) (${recentPaths})`),
+  target("M", "max by (observer, gateway_host, gateway_ip, gateway_zone, gateway_subnet, gateway_interface, destination_subnet, route_metric) (dnsnetscapeatlas_gateway_info)"),
+  target("N", "max by (host, host_id, zone) (dnsnetscapeatlas_agent_info)"),
 ];
 
 const interfacePanel = dashboard.panels.find((candidate) => candidate.id === 8);
@@ -78,5 +80,5 @@ if (flowPanel) {
   ];
 }
 
-dashboard.version = Math.max(Number(dashboard.version) || 0, 6);
+dashboard.version = Math.max(Number(dashboard.version) || 0, 7);
 fs.writeFileSync(dashboardPath, `${JSON.stringify(dashboard, null, 2)}\n`);

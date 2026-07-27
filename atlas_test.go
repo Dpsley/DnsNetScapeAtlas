@@ -196,6 +196,10 @@ func TestLoadConfigUsesSystemHostname(t *testing.T) {
 	if cfg.ReverseDNS.Enabled == nil || !*cfg.ReverseDNS.Enabled || cfg.ReverseDNS.TimeoutMilliseconds != defaultReverseDNSTimeoutMilliseconds {
 		t.Fatalf("unexpected reverse DNS defaults: %#v", cfg.ReverseDNS)
 	}
+	if cfg.MetricsIntervalSec != minAutomaticMetricsIntervalSeconds ||
+		cfg.MetricsJitterMinutes != defaultMetricsJitterMinutes {
+		t.Fatalf("unsafe automatic metrics defaults: %#v", cfg.Config)
+	}
 }
 
 func TestResolvedHostZoneUsesLocalIP(t *testing.T) {
@@ -209,6 +213,49 @@ func TestResolvedHostZoneUsesLocalIP(t *testing.T) {
 	}
 	if got := resolvedHostZone(cfg, []string{"10.42.1.42", "8.8.8.8"}); got != "mixed" {
 		t.Fatalf("resolved zone = %q, want mixed", got)
+	}
+}
+
+func TestResolvedHostZoneIgnoresExternalVPNAddressForPlacement(t *testing.T) {
+	network, err := parseNamedCIDR("internal", "10.101.14.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := CompiledConfig{
+		Config:    Config{Zone: "auto"},
+		localNets: []NamedNet{network},
+	}
+	interfaces := []NetworkInterfaceSnapshot{
+		{
+			Name: "Ethernet",
+			Addresses: []InterfaceAddress{{
+				IP: "10.101.14.10", CIDR: "10.101.14.10/24",
+			}},
+		},
+		{
+			Name: "OpenVPN Data Channel Offload",
+			Addresses: []InterfaceAddress{{
+				IP: "15.8.0.3", CIDR: "15.8.0.3/24",
+			}},
+		},
+	}
+	if got := resolvedHostZoneFromInterfaces(cfg, interfaces, nil); got != "internal" {
+		t.Fatalf("VPN address changed host placement to %q, want internal", got)
+	}
+
+	interfaces = append(interfaces, NetworkInterfaceSnapshot{
+		Name: "Ethernet 2",
+		Addresses: []InterfaceAddress{{
+			IP: "198.51.100.55", CIDR: "198.51.100.55/24",
+		}},
+	})
+	if got := resolvedHostZoneFromInterfaces(cfg, interfaces, nil); got != "mixed" {
+		t.Fatalf("physical external address produced %q, want mixed", got)
+	}
+
+	cfg.Zone = "external"
+	if got := resolvedHostZoneFromInterfaces(cfg, interfaces[:2], nil); got != "external" {
+		t.Fatalf("explicit zone was ignored: got %q", got)
 	}
 }
 
@@ -271,6 +318,61 @@ func TestRoutesSelectLongestPrefixAndParseTextFallback(t *testing.T) {
 	}
 	if route := gatewayForDestination(routes, "8.8.8.8"); route.Gateway != "203.0.113.1" {
 		t.Fatalf("default route = %#v", route)
+	}
+}
+
+func TestSocketToFlowRecordsDefaultGatewayForExternalTraffic(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.FlowFilter.Mode = "all"
+	routes, err := parseLinuxRoutesText("default via 10.42.1.1 dev eth0 metric 100\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := socketToFlow(cfg, SocketRow{
+		Protocol: "tcp", LocalIP: "10.42.1.58", LocalPort: 40000,
+		RemoteIP: "203.0.113.54", RemotePort: 443,
+	}, nil, routes, time.Now())
+	if flow == nil {
+		t.Fatal("socketToFlow returned nil")
+	}
+	if flow.GatewayIP != "10.42.1.1" || flow.GatewayInterface != "eth0" {
+		t.Fatalf("external flow gateway = %#v, want 10.42.1.1 through eth0", flow)
+	}
+}
+
+func TestGatewayObservationsAssociateGatewayWithInterfaceAndDestinationSubnets(t *testing.T) {
+	internal, err := parseNamedCIDR("internal", "10.100.1.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := CompiledConfig{
+		Config:    Config{HostID: "agent-1", HostName: "agent-1"},
+		localNets: []NamedNet{internal}, knownByIP: map[string]KnownHost{},
+	}
+	interfaces := []NetworkInterfaceSnapshot{{
+		Name: "eth0",
+		Addresses: []InterfaceAddress{{
+			IP: "10.100.1.2", CIDR: "10.100.1.2/24", Subnet: "10.100.1.0/24",
+		}},
+	}}
+	routes, err := parseLinuxRoutesText(
+		"default via 10.100.1.1 dev eth0 metric 100\n" +
+			"10.200.0.0/16 via 10.100.1.1 dev eth0 metric 20\n",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := gatewayObservations(cfg, interfaces, routes)
+	if len(got) != 2 {
+		t.Fatalf("gateway observations = %#v, want two routes", got)
+	}
+	for _, gateway := range got {
+		if gateway.IP != "10.100.1.1" || gateway.Subnet != "10.100.1.0/24" || gateway.Interface != "eth0" {
+			t.Fatalf("unexpected gateway observation: %#v", gateway)
+		}
+	}
+	if got[0].DestinationSubnet != "10.200.0.0/16" || got[1].DestinationSubnet != "0.0.0.0/0" {
+		t.Fatalf("route destinations were not retained: %#v", got)
 	}
 }
 
@@ -395,9 +497,13 @@ func TestResolvePeerHostnamesCachesResultAndKeepsStableNodeID(t *testing.T) {
 func TestHostnameCachePersistsInAgentState(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "atlas-agent-state.json")
 	checkedAt := time.Date(2026, 7, 22, 12, 0, 0, 0, time.UTC)
-	state := AgentState{HostnameCache: map[string]HostnameCacheEntry{
-		"10.42.1.61": {Name: "metrics.example.test", CheckedAt: checkedAt},
-	}}
+	state := AgentState{
+		HostnameCache: map[string]HostnameCacheEntry{
+			"10.42.1.61": {Name: "metrics.example.test", CheckedAt: checkedAt},
+		},
+		LastAutomaticMetricsAttempt: checkedAt.Add(time.Hour),
+		NextAutomaticMetricsAttempt: checkedAt.Add(2 * time.Hour),
+	}
 	if err := saveAgentState(path, state); err != nil {
 		t.Fatal(err)
 	}
@@ -409,6 +515,10 @@ func TestHostnameCachePersistsInAgentState(t *testing.T) {
 	if entry.Name != "metrics.example.test" || !entry.CheckedAt.Equal(checkedAt) {
 		t.Fatalf("unexpected cached hostname: %#v", entry)
 	}
+	if !loaded.LastAutomaticMetricsAttempt.Equal(state.LastAutomaticMetricsAttempt) ||
+		!loaded.NextAutomaticMetricsAttempt.Equal(state.NextAutomaticMetricsAttempt) {
+		t.Fatalf("automatic metrics schedule was not persisted: %#v", loaded)
+	}
 }
 
 func TestSampleConfigTargetsMetricsGateway(t *testing.T) {
@@ -416,7 +526,9 @@ func TestSampleConfigTargetsMetricsGateway(t *testing.T) {
 	if cfg.HostID != "" || cfg.HostName != "" || cfg.Zone != "auto" {
 		t.Fatalf("sample config must use automatic host identity: %#v", cfg)
 	}
-	if cfg.MetricsURL != "" || cfg.MetricsIntervalSec != 30 {
+	if cfg.MetricsURL != "" ||
+		cfg.MetricsIntervalSec != minAutomaticMetricsIntervalSeconds ||
+		cfg.MetricsJitterMinutes != defaultMetricsJitterMinutes {
 		t.Fatalf("unexpected metrics settings: %#v", cfg)
 	}
 	if len(cfg.FlowFilter.IncludeCIDR) != 0 || len(cfg.Networks) != 0 {
@@ -424,6 +536,38 @@ func TestSampleConfigTargetsMetricsGateway(t *testing.T) {
 	}
 	if cfg.FlowFilter.Mode != "all" || cfg.AutoDiscoverLocalSubnets == nil || !*cfg.AutoDiscoverLocalSubnets {
 		t.Fatalf("automatic network discovery is not enabled: %#v", cfg)
+	}
+}
+
+func TestAutomaticMetricsScheduleUsesStableMinuteAndHourlyMinimum(t *testing.T) {
+	cfg := CompiledConfig{Config: Config{
+		HostID: "agent-42", MetricsIntervalSec: 30, MetricsJitterMinutes: 60,
+	}}
+	now := time.Date(2026, 7, 27, 12, 17, 30, 0, time.UTC)
+	first := initialAutomaticMetricsPush(now, cfg)
+	again := initialAutomaticMetricsPush(now, cfg)
+	if !first.Equal(again) || !first.After(now) || first.Second() != 0 {
+		t.Fatalf("unstable initial metrics slot: %s and %s", first, again)
+	}
+	if first.Sub(now) > time.Hour {
+		t.Fatalf("initial metrics slot %s is outside the next hourly window", first)
+	}
+
+	state := AgentState{NextAutomaticMetricsAttempt: first}
+	if automaticMetricsPushDue(first.Add(-time.Second), state, cfg) {
+		t.Fatal("automatic push became due before its assigned slot")
+	}
+	if !automaticMetricsPushDue(first, state, cfg) {
+		t.Fatal("automatic push was not due at its assigned slot")
+	}
+	state.LastAutomaticMetricsAttempt = first
+	state.NextAutomaticMetricsAttempt = first.Add(30 * time.Second)
+	if automaticMetricsPushDue(first.Add(30*time.Second), state, cfg) {
+		t.Fatal("automatic metrics were allowed more often than hourly")
+	}
+	state.NextAutomaticMetricsAttempt = first.Add(time.Hour)
+	if !automaticMetricsPushDue(first.Add(time.Hour), state, cfg) {
+		t.Fatal("automatic metrics were not allowed after one hour")
 	}
 }
 
@@ -618,6 +762,10 @@ func TestPushPrometheusMetricsUsesLoggerContract(t *testing.T) {
 				Device: "/dev/sda1", Filesystem: "ext4", MountPoint: "/", TotalBytes: 1000, AvailableBytes: 600,
 			}},
 		},
+		Gateways: []GatewayObservation{{
+			IP: "10.42.1.1", Name: "10.42.1.1", Zone: "internal", Subnet: "10.42.1.0/24",
+			Interface: "eth0", DestinationSubnet: "0.0.0.0/0", RouteMetric: 100,
+		}},
 		Listeners: []Listener{
 			{Protocol: "tcp", BindIP: "0.0.0.0", Port: 443, ProcessName: "nginx", PID: 123},
 			{Protocol: "tcp", BindIP: "0.0.0.0", Port: 443, ProcessName: "nginx", PID: 456},
@@ -649,6 +797,7 @@ func TestPushPrometheusMetricsUsesLoggerContract(t *testing.T) {
 	for _, fragment := range []string{
 		`dnsnetscapeatlas_agent_info{host="host-a",host_id="host-a",zone="internal"} 1`,
 		`dnsnetscapeatlas_host_ip_info{cidr="10.42.1.10/24",company_public="false",host="host-a",interface="eth0",ip="10.42.1.10",subnet="10.42.1.0/24",zone="internal"} 1`,
+		`dnsnetscapeatlas_gateway_info{destination_subnet="0.0.0.0/0",gateway_host="10.42.1.1",gateway_interface="eth0",gateway_ip="10.42.1.1",gateway_subnet="10.42.1.0/24",gateway_zone="internal",observer="host-a",route_metric="100"} 1`,
 		`dnsnetscapeatlas_host_system_info{architecture="amd64",host="host-a",kernel="6.1.0",os_name="Debian GNU/Linux",os_version="12"} 1`,
 		`dnsnetscapeatlas_host_memory_total_bytes{host="host-a"} 8000000000`,
 		`dnsnetscapeatlas_host_disk_total_bytes{device="/dev/sda1",filesystem="ext4",host="host-a",mount_point="/"} 1000`,

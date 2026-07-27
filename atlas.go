@@ -39,6 +39,7 @@ type Config struct {
 	MetricsService           string              `json:"metrics_service"`
 	MetricsAuthToken         string              `json:"metrics_auth_token"`
 	MetricsIntervalSec       int                 `json:"metrics_interval_seconds"`
+	MetricsJitterMinutes     int                 `json:"metrics_jitter_minutes"`
 	StateFile                string              `json:"state_file"`
 	IntervalSeconds          int                 `json:"interval_seconds"`
 	RequestTimeoutSecs       int                 `json:"request_timeout_seconds"`
@@ -215,6 +216,7 @@ type InferredPathRecord struct {
 
 type Snapshot struct {
 	Host          HostSnapshot         `json:"host"`
+	Gateways      []GatewayObservation `json:"gateways"`
 	Listeners     []Listener           `json:"listeners"`
 	Flows         []FlowRecord         `json:"flows"`
 	InferredPaths []InferredPathRecord `json:"inferred_paths"`
@@ -224,11 +226,13 @@ type Snapshot struct {
 }
 
 type AgentState struct {
-	Day            string                         `json:"day"`
-	Flows          map[string]*FlowRecord         `json:"flows"`
-	InferredPaths  map[string]*InferredPathRecord `json:"inferred_paths,omitempty"`
-	SocketCounters map[string]SocketCounter       `json:"socket_counters,omitempty"`
-	HostnameCache  map[string]HostnameCacheEntry  `json:"hostname_cache,omitempty"`
+	Day                         string                         `json:"day"`
+	Flows                       map[string]*FlowRecord         `json:"flows"`
+	InferredPaths               map[string]*InferredPathRecord `json:"inferred_paths,omitempty"`
+	SocketCounters              map[string]SocketCounter       `json:"socket_counters,omitempty"`
+	HostnameCache               map[string]HostnameCacheEntry  `json:"hostname_cache,omitempty"`
+	LastAutomaticMetricsAttempt time.Time                      `json:"last_automatic_metrics_attempt,omitempty"`
+	NextAutomaticMetricsAttempt time.Time                      `json:"next_automatic_metrics_attempt,omitempty"`
 }
 
 type HostnameCacheEntry struct {
@@ -307,6 +311,16 @@ type RouteInfo struct {
 	Metric      int
 }
 
+type GatewayObservation struct {
+	IP                string `json:"ip"`
+	Name              string `json:"name"`
+	Zone              string `json:"zone"`
+	Subnet            string `json:"subnet"`
+	Interface         string `json:"interface"`
+	DestinationSubnet string `json:"destination_subnet"`
+	RouteMetric       int    `json:"route_metric"`
+}
+
 type linuxRouteRow struct {
 	Destination string `json:"dst"`
 	Gateway     string `json:"gateway"`
@@ -337,6 +351,8 @@ const (
 	maxConcurrentReverseDNSLookups       = 8
 	defaultMaxInferredPathsPerSnapshot   = 256
 	maxRetainedInferredPaths             = 2048
+	minAutomaticMetricsIntervalSeconds   = 3600
+	defaultMetricsJitterMinutes          = 60
 	defaultUpgradeRepository             = "Dpsley/DnsNetScapeAtlas"
 	defaultUpgradeTimeout                = 5 * time.Minute
 )
@@ -674,15 +690,19 @@ func runCommand(args []string) error {
 		interval = 5 * time.Second
 	}
 
-	var lastMetricsAttempt time.Time
-	for {
-		state, err := loadAgentState(cfg.StateFile)
-		if err != nil {
-			log.Printf("state load failed: %v", err)
-			time.Sleep(interval)
-			continue
+	state, err := loadAgentState(cfg.StateFile)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if normalizeAutomaticMetricsSchedule(now, &state, cfg) {
+		if err := saveAgentState(cfg.StateFile, state); err != nil {
+			return fmt.Errorf("save metrics schedule: %w", err)
 		}
+	}
+	log.Printf("next automatic metrics push: %s", state.NextAutomaticMetricsAttempt.Format(time.RFC3339))
 
+	for {
 		snapshot, err := collectSnapshot(cfg, &state)
 		if err != nil {
 			log.Printf("collect failed: %v", err)
@@ -690,19 +710,80 @@ func runCommand(args []string) error {
 			continue
 		}
 
-		if err := saveAgentState(cfg.StateFile, state); err != nil {
-			log.Printf("state save failed: %v", err)
-		}
-
-		if cfg.MetricsURL != "" && (lastMetricsAttempt.IsZero() || time.Since(lastMetricsAttempt) >= time.Duration(cfg.MetricsIntervalSec)*time.Second) {
-			lastMetricsAttempt = time.Now()
+		now = time.Now().UTC()
+		if automaticMetricsPushDue(now, state, cfg) {
+			state.LastAutomaticMetricsAttempt = now
+			state.NextAutomaticMetricsAttempt = now.Add(automaticMetricsInterval(cfg))
+			if err := saveAgentState(cfg.StateFile, state); err != nil {
+				log.Printf("state save before metrics push failed: %v", err)
+				time.Sleep(interval)
+				continue
+			}
 			if err := pushPrometheusMetrics(cfg, snapshot); err != nil {
 				log.Printf("metrics push failed: %v", err)
 			}
+			log.Printf("next automatic metrics push: %s", state.NextAutomaticMetricsAttempt.Format(time.RFC3339))
+		} else if err := saveAgentState(cfg.StateFile, state); err != nil {
+			log.Printf("state save failed: %v", err)
 		}
 
 		time.Sleep(interval)
 	}
+}
+
+func automaticMetricsInterval(cfg CompiledConfig) time.Duration {
+	seconds := cfg.MetricsIntervalSec
+	if seconds < minAutomaticMetricsIntervalSeconds {
+		seconds = minAutomaticMetricsIntervalSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func initialAutomaticMetricsPush(now time.Time, cfg CompiledConfig) time.Time {
+	interval := automaticMetricsInterval(cfg)
+	windowMinutes := cfg.MetricsJitterMinutes
+	if windowMinutes <= 0 {
+		windowMinutes = defaultMetricsJitterMinutes
+	}
+	if maximum := int(interval / time.Minute); windowMinutes > maximum {
+		windowMinutes = maximum
+	}
+	sum := sha256.Sum256([]byte(cfg.HostID))
+	var value uint64
+	for _, part := range sum[:8] {
+		value = value<<8 | uint64(part)
+	}
+	offset := time.Duration(value%uint64(windowMinutes)) * time.Minute
+	intervalSeconds := int64(interval / time.Second)
+	candidate := time.Unix((now.UTC().Unix()/intervalSeconds)*intervalSeconds, 0).UTC().Add(offset)
+	if !candidate.After(now) {
+		candidate = candidate.Add(interval)
+	}
+	return candidate
+}
+
+func normalizeAutomaticMetricsSchedule(now time.Time, state *AgentState, cfg CompiledConfig) bool {
+	interval := automaticMetricsInterval(cfg)
+	if state.NextAutomaticMetricsAttempt.IsZero() || !state.NextAutomaticMetricsAttempt.After(now) {
+		state.NextAutomaticMetricsAttempt = initialAutomaticMetricsPush(now, cfg)
+		return true
+	}
+	if !state.LastAutomaticMetricsAttempt.IsZero() {
+		earliest := state.LastAutomaticMetricsAttempt.Add(interval)
+		if state.NextAutomaticMetricsAttempt.Before(earliest) {
+			state.NextAutomaticMetricsAttempt = earliest
+			return true
+		}
+	}
+	return false
+}
+
+func automaticMetricsPushDue(now time.Time, state AgentState, cfg CompiledConfig) bool {
+	if state.NextAutomaticMetricsAttempt.IsZero() || now.Before(state.NextAutomaticMetricsAttempt) {
+		return false
+	}
+	return state.LastAutomaticMetricsAttempt.IsZero() ||
+		!now.Before(state.LastAutomaticMetricsAttempt.Add(automaticMetricsInterval(cfg)))
 }
 
 func sampleConfigCommand() error {
@@ -722,7 +803,8 @@ func sampleConfig() Config {
 		MetricsURL:               "",
 		MetricsService:           "",
 		MetricsAuthToken:         "",
-		MetricsIntervalSec:       30,
+		MetricsIntervalSec:       minAutomaticMetricsIntervalSeconds,
+		MetricsJitterMinutes:     defaultMetricsJitterMinutes,
 		StateFile:                "atlas-agent-state.json",
 		IntervalSeconds:          5,
 		RequestTimeoutSecs:       5,
@@ -814,8 +896,15 @@ func loadConfig(path string) (CompiledConfig, error) {
 	if cfg.MetricsAuthToken == "" {
 		cfg.MetricsAuthToken = os.Getenv("ATLAS_METRICS_TOKEN")
 	}
-	if cfg.MetricsIntervalSec <= 0 {
-		cfg.MetricsIntervalSec = 30
+	if cfg.MetricsIntervalSec < minAutomaticMetricsIntervalSeconds {
+		cfg.MetricsIntervalSec = minAutomaticMetricsIntervalSeconds
+	}
+	if cfg.MetricsJitterMinutes <= 0 {
+		cfg.MetricsJitterMinutes = defaultMetricsJitterMinutes
+	}
+	maxJitterMinutes := cfg.MetricsIntervalSec / 60
+	if cfg.MetricsJitterMinutes > maxJitterMinutes {
+		cfg.MetricsJitterMinutes = maxJitterMinutes
 	}
 	if cfg.FlowFilter.Mode == "" {
 		cfg.FlowFilter.Mode = "peer"
@@ -964,7 +1053,7 @@ func collectSnapshot(cfg CompiledConfig, state *AgentState) (Snapshot, error) {
 	}
 	cfg.HostName = resolveAutomaticHostName(cfg, state, interfaces, now, net.DefaultResolver)
 	ips := uniqueStrings(append(configuredLocalIPs(cfg), interfaceIPs(interfaces)...))
-	hostZone := resolvedHostZone(cfg, ips)
+	hostZone := resolvedHostZoneFromInterfaces(cfg, interfaces, configuredLocalIPs(cfg))
 	cfg.hostZone = hostZone
 	pruneSuppressedFlows(cfg, state.Flows)
 	listeners, err := collectListeners()
@@ -978,6 +1067,7 @@ func collectSnapshot(cfg CompiledConfig, state *AgentState) (Snapshot, error) {
 	routes, _ := collectRoutes()
 	applySocketRates(state, sockets, now)
 	cfg.resolvedByIP = resolvePeerHostnames(cfg, state, sockets, now, net.DefaultResolver)
+	gateways := gatewayObservations(cfg, interfaces, routes)
 
 	for _, flow := range state.Flows {
 		flow.ActiveConnections = 0
@@ -1097,6 +1187,7 @@ func collectSnapshot(cfg CompiledConfig, state *AgentState) (Snapshot, error) {
 			Disks:      collectDiskVolumes(),
 			LastSeen:   now,
 		},
+		Gateways:      gateways,
 		Listeners:     listeners,
 		Flows:         flows,
 		InferredPaths: paths,
@@ -1127,6 +1218,43 @@ func resolvedHostZone(cfg CompiledConfig, ips []string) string {
 		return "external"
 	}
 	return "internal"
+}
+
+func resolvedHostZoneFromInterfaces(cfg CompiledConfig, interfaces []NetworkInterfaceSnapshot, configuredIPs []string) string {
+	if zone := strings.TrimSpace(cfg.Zone); zone != "" && !strings.EqualFold(zone, "auto") {
+		return normalizeConfiguredZone(zone)
+	}
+	placementIPs := append([]string{}, configuredIPs...)
+	for _, networkInterface := range interfaces {
+		virtual := isVirtualPlacementInterface(networkInterface.Name)
+		for _, address := range networkInterface.Addresses {
+			if virtual && classifyIP(cfg.localNets, address.IP) == "external" {
+				continue
+			}
+			placementIPs = append(placementIPs, address.IP)
+		}
+	}
+	return resolvedHostZone(cfg, uniqueStrings(placementIPs))
+}
+
+func isVirtualPlacementInterface(name string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range []string{
+		"br-", "cni", "docker", "flannel", "kube", "podman", "tap", "tun", "veth", "virbr", "weave", "wg",
+	} {
+		if strings.HasPrefix(normalized, prefix) {
+			return true
+		}
+	}
+	for _, fragment := range []string{
+		"default switch", "hamachi", "hyper-v", "loopback", "openvpn", "tailscale",
+		"virtualbox", "vethernet", "vmware", "vpn", "wireguard", "wintun", "wsl", "zerotier",
+	} {
+		if strings.Contains(normalized, fragment) {
+			return true
+		}
+	}
+	return false
 }
 
 func configuredLocalIPs(cfg CompiledConfig) []string {
@@ -1493,6 +1621,74 @@ func gatewayForDestination(routes []RouteInfo, destination string) RouteInfo {
 	return RouteInfo{}
 }
 
+func gatewayObservations(cfg CompiledConfig, interfaces []NetworkInterfaceSnapshot, routes []RouteInfo) []GatewayObservation {
+	observations := make([]GatewayObservation, 0, len(routes))
+	seen := map[string]bool{}
+	for _, route := range routes {
+		if route.Gateway == "" || route.Destination == nil {
+			continue
+		}
+		_, name, zone, configuredSubnet := nodeForIP(cfg, route.Gateway, false)
+		subnet := gatewaySubnetForInterface(interfaces, route.Interface, route.Gateway)
+		if subnet == "" {
+			subnet = configuredSubnet
+		}
+		observation := GatewayObservation{
+			IP:                route.Gateway,
+			Name:              name,
+			Zone:              zone,
+			Subnet:            subnet,
+			Interface:         route.Interface,
+			DestinationSubnet: route.Destination.String(),
+			RouteMetric:       route.Metric,
+		}
+		key := strings.Join([]string{
+			observation.IP,
+			observation.Interface,
+			observation.Subnet,
+			observation.DestinationSubnet,
+			strconv.Itoa(observation.RouteMetric),
+		}, "|")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		observations = append(observations, observation)
+	}
+	sort.Slice(observations, func(i, j int) bool {
+		if observations[i].IP != observations[j].IP {
+			return observations[i].IP < observations[j].IP
+		}
+		if observations[i].RouteMetric != observations[j].RouteMetric {
+			return observations[i].RouteMetric < observations[j].RouteMetric
+		}
+		if observations[i].DestinationSubnet != observations[j].DestinationSubnet {
+			return observations[i].DestinationSubnet < observations[j].DestinationSubnet
+		}
+		return observations[i].Interface < observations[j].Interface
+	})
+	return observations
+}
+
+func gatewaySubnetForInterface(interfaces []NetworkInterfaceSnapshot, interfaceName, gatewayIP string) string {
+	ip := net.ParseIP(gatewayIP)
+	if ip == nil {
+		return ""
+	}
+	for _, networkInterface := range interfaces {
+		if interfaceName != "" && networkInterface.Name != interfaceName {
+			continue
+		}
+		for _, address := range networkInterface.Addresses {
+			_, network, err := net.ParseCIDR(address.CIDR)
+			if err == nil && network.Contains(ip) {
+				return network.String()
+			}
+		}
+	}
+	return ""
+}
+
 func decodeWindowsJSONArray(out string, target any) error {
 	data := bytes.TrimSpace([]byte(out))
 	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
@@ -1602,7 +1798,7 @@ func socketToFlow(cfg CompiledConfig, sock SocketRow, listeners map[string]Liste
 	gatewayZone := ""
 	gatewaySubnet := ""
 	gatewayInterface := ""
-	if !inbound && classifyIP(cfg.localNets, targetIP) == "internal" {
+	if !inbound {
 		if route := gatewayForDestination(routes, targetIP); route.Gateway != "" {
 			gatewayID, name, zone, subnet := nodeForIP(cfg, route.Gateway, false)
 			if gatewayID != "" && gatewayID != sourceID && gatewayID != targetID && route.Gateway != sourceIP && route.Gateway != targetIP {
@@ -2809,6 +3005,21 @@ func prometheusMetrics(snapshot Snapshot) string {
 		labels["zone"] = classifyIP(nil, ip)
 		labels["company_public"] = "false"
 		writePrometheusSample(&out, "dnsnetscapeatlas_host_ip_info", labels, 1)
+	}
+
+	writePrometheusFamily(&out, "dnsnetscapeatlas_gateway_info", "Gateways discovered from the agent route table; no agent on the gateway is required.", "gauge")
+	for _, gateway := range snapshot.Gateways {
+		labels := map[string]string{
+			"observer":           host,
+			"gateway_host":       fallback(gateway.Name, gateway.IP),
+			"gateway_ip":         gateway.IP,
+			"gateway_zone":       gateway.Zone,
+			"gateway_subnet":     gateway.Subnet,
+			"gateway_interface":  gateway.Interface,
+			"destination_subnet": gateway.DestinationSubnet,
+			"route_metric":       strconv.Itoa(gateway.RouteMetric),
+		}
+		writePrometheusSample(&out, "dnsnetscapeatlas_gateway_info", labels, 1)
 	}
 
 	writePrometheusFamily(&out, "dnsnetscapeatlas_host_system_info", "Operating system and kernel information reported by the agent.", "gauge")

@@ -79,18 +79,70 @@ const flows = [
     source_local: "true", source_process: "docker-proxy", target_host: "api.example.test", target_ip: "10.42.1.58",
     target_process: "nginx", target_port: "443", Value: 1,
   }),
+  flow({
+    observer: "app-agent-01",
+    source_host: "api.example.test", source_ip: "10.42.1.58", source_process: "curl",
+    target_host: "ip:10.50.3.44", target_ip: "10.50.3.44", target_zone: "internal", target_subnet: "private",
+    target_process: "unknown", target_port: "8443", gateway_host: "10.42.1.1", gateway_ip: "10.42.1.1",
+    gateway_zone: "internal", gateway_subnet: "10.42.1.0/24", gateway_interface: "eth0", Value: 1,
+  }),
+  flow({
+    observer: "app-agent-01",
+    source_host: "api.example.test", source_ip: "10.42.1.58", source_process: "python",
+    target_host: "ip:155.212.204.7", target_ip: "155.212.204.7", target_zone: "external", target_subnet: "",
+    target_process: "unknown", target_port: "443", gateway_host: "", gateway_ip: "",
+    gateway_zone: "", gateway_subnet: "", gateway_interface: "", Value: 1,
+  }),
+  flow({
+    observer: "app-agent-01",
+    source_host: "api.example.test", source_ip: "10.42.1.58", source_process: "ssh",
+    target_host: "ip:10.101.1.3", target_ip: "10.101.1.3", target_zone: "internal", target_subnet: "private",
+    target_process: "sshd", target_port: "22", gateway_host: "10.42.1.1", gateway_ip: "10.42.1.1",
+    gateway_zone: "internal", gateway_subnet: "10.42.1.0/24", gateway_interface: "eth0", Value: 1,
+  }),
+  flow({
+    observer: "app-agent-01",
+    source_host: "api.example.test", source_ip: "10.42.1.58", source_process: "ssh",
+    target_host: "ip:10.101.3.13", target_ip: "10.101.3.13", target_zone: "internal", target_subnet: "private",
+    target_process: "sshd", target_port: "22", gateway_host: "10.42.1.1", gateway_ip: "10.42.1.1",
+    gateway_zone: "internal", gateway_subnet: "10.42.1.0/24", gateway_interface: "eth0", Value: 1,
+  }),
 ];
 
 const transmit = flows.map((row, index) => ({ ...row, Value: (index + 1) * 1000 }));
 const hosts = [
   { ip: "10.42.1.58", host: "api.example.test", zone: "internal", interface: "eth0", cidr: "10.42.1.58/24", subnet: "10.42.1.0/24", company_public: "false", Value: 1 },
+  { ip: "15.8.0.3", host: "api.example.test", zone: "external", interface: "OpenVPN Data Channel Offload", cidr: "15.8.0.3/24", subnet: "", company_public: "false", Value: 1 },
   { ip: "10.42.1.61", host: "edge-agent-01", zone: "internal", interface: "eth0", cidr: "10.42.1.61/24", subnet: "10.42.1.0/24", company_public: "false", Value: 1 },
   { ip: "198.51.100.55", host: "edge-agent-01", zone: "external", interface: "ens3", cidr: "198.51.100.55/24", subnet: "", company_public: "false", Value: 1 },
   { ip: "172.19.0.1", host: "edge-agent-01", zone: "internal", interface: "docker0", cidr: "172.19.0.1/16", subnet: "172.19.0.0/16", company_public: "false", Value: 1 },
   { ip: "203.0.113.60", host: "public-agent-01", zone: "external", interface: "ens3", cidr: "203.0.113.60/24", subnet: "", company_public: "true", Value: 1 },
   { ip: "10.42.2.20", host: "db-01", zone: "internal", interface: "eth0", cidr: "10.42.2.20/24", subnet: "10.42.2.0/24", company_public: "false", Value: 1 },
 ];
+const gateways = [
+  {
+    observer: "app-agent-01", gateway_host: "10.42.1.1", gateway_ip: "10.42.1.1",
+    gateway_zone: "internal", gateway_subnet: "10.42.1.0/24", gateway_interface: "eth0",
+    destination_subnet: "0.0.0.0/0", route_metric: "100", Value: 1,
+  },
+  {
+    observer: "edge-agent-01", gateway_host: "10.42.2.1", gateway_ip: "10.42.2.1",
+    gateway_zone: "internal", gateway_subnet: "10.42.2.0/24", gateway_interface: "eth0",
+    destination_subnet: "10.42.2.0/24", route_metric: "20", Value: 1,
+  },
+  {
+    observer: "app-agent-01", gateway_host: "10.42.1.1", gateway_ip: "10.42.1.1",
+    gateway_zone: "internal", gateway_subnet: "10.42.1.0/24", gateway_interface: "eth0",
+    destination_subnet: "10.50.0.0/16", route_metric: "30", Value: 1,
+  },
+];
 const hostNames = [...new Set(hosts.map((row) => row.host))];
+const identities = hostNames.map((host) => ({
+  host,
+  host_id: host === "api.example.test" ? "app-agent-01" : host,
+  zone: "internal",
+  Value: 1,
+}));
 const systems = hostNames.map((host) => ({ host, os_name: "Debian GNU/Linux", os_version: "12", kernel: "6.1.0", architecture: "amd64", Value: 1 }));
 const memoryTotal = hostNames.map((host) => ({ host, Value: 8_000_000_000 }));
 const memoryAvailable = hostNames.map((host) => ({ host, Value: 4_000_000_000 }));
@@ -109,14 +161,56 @@ const inferredPaths = [{
 }];
 const inferredTransmit = inferredPaths.map((row) => ({ ...row, Value: 8_000 }));
 
+function chartMock() {
+  const handlers = {};
+  const zrHandlers = {};
+  const actions = [];
+  const updates = [];
+  const zrRefreshes = [];
+  const zr = {
+    handlers: zrHandlers,
+    on: (event, handler) => { zrHandlers[event] = handler; },
+    off: (event, handler) => {
+      if (zrHandlers[event] === handler) {
+        delete zrHandlers[event];
+      }
+    },
+    refresh: () => { zrRefreshes.push(true); },
+  };
+  const mock = {
+    handlers,
+    zrHandlers,
+    actions,
+    updates,
+    zrRefreshes,
+    model: null,
+    getWidth: () => 1600,
+    getHeight: () => 800,
+    getZr: () => zr,
+    getModel: () => mock.model,
+    convertToPixel: (_finder, value) => value,
+    on: (event, handler) => { handlers[event] = handler; },
+    off: (event, handler) => {
+      if (handlers[event] === handler) {
+        delete handlers[event];
+      }
+    },
+    dispatchAction: (action) => { actions.push(action); },
+    setOption: (option, settings) => { updates.push({ option, settings }); },
+  };
+  return mock;
+}
+
+const chart = chartMock();
 const context = {
   panel: {
-    chart: { getWidth: () => 1600, getHeight: () => 800 },
+    chart,
     data: {
       series: [
         frame("A", flows), frame("B", transmit), frame("C", hosts), frame("D", systems),
         frame("E", memoryTotal), frame("F", memoryAvailable), frame("G", diskTotal), frame("H", diskAvailable),
         frame("I", interfaces), frame("J", listeners), frame("K", inferredPaths), frame("L", inferredTransmit),
+        frame("M", gateways), frame("N", identities),
       ],
     },
   },
@@ -134,13 +228,26 @@ const inferredLinks = graph.links.filter((link) => link.kind === "inferred");
 assert(graph.layout === "none", `expected fixed node layout, got ${graph.layout}`);
 assert(option.animation === false, "chart animation must stay disabled between refreshes");
 assert(graph.draggable === false, "nodes must not float after dragging");
-assert(graph.data.length === 6, `expected 6 nodes including gateway, got ${graph.data.length}`);
-assert(directLinks.length === 5, `expected 5 grouped directional arrows, got ${directLinks.length}`);
+assert(
+  graph.emphasis.focus === "none" &&
+  graph.blur.itemStyle.opacity === 0.12 &&
+  graph.blur.lineStyle.opacity === 0.025,
+  "optimized highlight must preserve the reference version's dimming values"
+);
+assert(graph.data.length === 11, `expected 11 nodes including two agentless gateways, got ${graph.data.length}`);
+assert(directLinks.length === 11, `expected 11 grouped directional arrows, got ${directLinks.length}`);
 assert(inferredLinks.length === 2, `expected two separate inferred route segments, got ${inferredLinks.length}`);
-assert(graph.data.find((node) => node.id === "host:api.example.test").name === "api.example.test", "agent hostname was not used");
-assert(graph.data.every((node) => [0, 1, 2].includes(node.category)), "zones must be only internal, external, or mixed");
+assert(graph.data.find((node) => node.id === "host:api.example.test").name === "app-agent-01", "local host_id was not preferred over reverse DNS name");
+assert(graph.data.every((node) => [0, 1, 2, 3, 4].includes(node.category)), "node category is outside the five topology classes");
 assert(graph.data.every((node) => Number.isFinite(node.x) && Number.isFinite(node.y)), "node coordinates must be finite");
 assert(new Set(graph.data.map((node) => `${node.x}|${node.y}`)).size === graph.data.length, "nodes overlap at identical coordinates");
+assert(graph.links.every((link) => link.lineStyle.width === 1.4) && graph.emphasis.lineStyle.width === 1.4, "all route and topology lines must use one fixed width");
+assert(
+  option.tooltip.enterable === true &&
+    option.tooltip.alwaysShowContent === false &&
+    option.tooltip.hideDelay === 1000,
+  "tooltip must remain enterable for one second and then hide when it is not hovered"
+);
 
 const ag = graph.data.find((node) => node.id === "host:api.example.test");
 const core = graph.data.find((node) => node.id === "host:edge-agent-01");
@@ -148,8 +255,61 @@ const db = graph.data.find((node) => node.id === "host:db-01");
 const corporatePublic = graph.data.find((node) => node.id === "host:public-agent-01");
 const external = graph.data.find((node) => node.ip === "198.51.100.54");
 assert(external.y < core.y && core.y < corporatePublic.y && corporatePublic.y < db.y, "nodes are not arranged in external, hosting, company public, local tiers");
+assert(external.y === -620 && core.y === -310 && corporatePublic.y === 0, "original compact upper-tier placement was not preserved");
 assert(ag.itemStyle.color !== db.itemStyle.color, "different internal subnets must receive stable different colors");
 assert(core.zone === "mixed" && core.ip === "198.51.100.55", "mixed host must display its external address");
+assert(external.itemStyle.color === "#D95F59", "unknown external node must be red");
+assert(core.itemStyle.color === "#E0A72E", "external agent must be yellow");
+assert(corporatePublic.itemStyle.color === "#3BA272", "company external address must be green");
+assert(
+  ag.symbolSize === 40 &&
+    core.symbolSize === 40 &&
+    external.symbolSize <= 18,
+  "network node symbols are larger than the compact map sizing"
+);
+assert(
+  ag.zone === "internal" &&
+    ag.role === "behind-gateway" &&
+    ag.ip === "10.42.1.58",
+  `VPN address incorrectly changed internal PC placement: ${JSON.stringify({
+    zone: ag.zone,
+    role: ag.role,
+    ip: ag.ip,
+  })}`
+);
+assert(graph.data.filter((node) => node.isGateway).every((node) => node.itemStyle.color === "#2979FF"), "gateways must be blue");
+assert(ag.parentGateway === "ip:10.42.1.1", `agent was not placed behind its subnet gateway: ${ag.parentGateway}`);
+assert(db.parentGateway === "ip:10.42.2.1", `database was not placed behind its routed gateway: ${db.parentGateway}`);
+const firstGateway = graph.data.find((node) => node.id === "ip:10.42.1.1");
+const positionedGateways = graph.data.filter((node) => node.isGateway);
+assert(
+  new Set(positionedGateways.map((gateway) => gateway.y)).size === 1 &&
+    new Set(positionedGateways.map((gateway) => gateway.x)).size === positionedGateways.length &&
+    positionedGateways.every((gateway) => gateway.symbolSize === 36),
+  "blue gateways must form one horizontal row"
+);
+assert(firstGateway.y < ag.y && firstGateway.label.formatter.includes("10.42.1.0/24"), "gateway row was not labelled above cyan subnet columns");
+const routedUnknown = graph.data.find((node) => node.ip === "10.50.3.44");
+assert(routedUnknown.subnet === "10.50.0.0/16" && routedUnknown.subnetGroup === "10.50.0.0/16" && routedUnknown.parentGateway === "ip:10.42.1.1", `route CIDR was not applied to an agentless endpoint: ${JSON.stringify(routedUnknown)}`);
+assert(ag.subnetGroup === "10.42.1.0/24" && (ag.x !== routedUnknown.x || ag.y !== routedUnknown.y), "different CIDR groups behind one gateway were not spatially separated");
+assert(routedUnknown.subnetHeader && routedUnknown.label.formatter.includes("10.50.0.0/16"), "routed subnet group has no visible CIDR header");
+const singleton1011 = graph.data.find((node) => node.ip === "10.101.1.3");
+const singleton1013 = graph.data.find((node) => node.ip === "10.101.3.13");
+assert(singleton1011.subnetGroup === "10.101.1.0/24" && singleton1013.subnetGroup === "10.101.3.0/24", "private fallback mixed singleton hosts from different /24 subnets");
+assert(
+  singleton1011.gatewayTree === singleton1013.gatewayTree &&
+    singleton1011.subnetCluster !== singleton1013.subnetCluster &&
+    (singleton1011.x !== singleton1013.x || singleton1011.y !== singleton1013.y),
+  "single-member cyan subnets were not separated inside their gateway tree"
+);
+const layoutWidth = Math.max(...graph.data.map((node) => node.x)) - Math.min(...graph.data.map((node) => node.x));
+const layoutHeight = Math.max(...graph.data.map((node) => node.y)) - Math.min(...graph.data.map((node) => node.y));
+const renderedAspect = (chart.getWidth() - 120) / (chart.getHeight() - 140);
+assert(
+  Math.abs(layoutWidth / layoutHeight - renderedAspect) < 0.01 &&
+    graph.data.every((node) => !Array.isArray(node.symbolSize)),
+  "graph coordinates can non-uniformly squash circular node symbols"
+);
 
 const agToCore = directLinks.find((link) => link.source === "host:api.example.test" && link.target === "host:edge-agent-01");
 assert(agToCore && agToCore.details.length === 2, "protocols in one direction must share one arrow");
@@ -159,14 +319,227 @@ assert(graph.links.some((link) => link.kind === "direct" && link.source === "ip:
 assert(graph.links.some((link) => link.kind === "inferred" && link.source === "ip:198.51.100.54" && link.target === "host:edge-agent-01"), "inferred route must remain separate from an existing direct arrow");
 assert(graph.links.some((link) => link.kind === "direct" && link.source === "host:edge-agent-01" && link.target === "ip:10.42.2.1"), "gateway ingress segment is missing");
 assert(graph.links.some((link) => link.kind === "direct" && link.source === "ip:10.42.2.1" && link.target === "host:db-01"), "gateway egress segment is missing");
+assert(graph.links.some((link) => link.kind === "topology" && link.source === "ip:10.42.1.1" && link.target === "host:api.example.test"), "subnet placement edge to the default gateway is missing");
+assert(graph.links.some((link) => link.kind === "topology" && link.source === "ip:10.42.2.1" && link.target === "host:db-01"), "routed subnet placement edge is missing");
+assert(!graph.links.some((link) => link.kind === "direct" && link.source === "host:api.example.test" && link.target === "ip:155.212.204.7"), "internal agent still bypasses its gateway on an external flow");
+assert(graph.links.some((link) => link.kind === "direct" && link.source === "ip:10.42.1.1" && link.target === "host:public-agent-01"), "gateway to company external egress segment is missing");
+const companyToInternet = graph.links.find((link) => link.kind === "direct" && link.source === "host:public-agent-01" && link.target === "ip:155.212.204.7");
+assert(companyToInternet && companyToInternet.details.some((detail) => detail.egressPublicIPs.includes("203.0.113.60")), "company external to Internet segment or public egress evidence is missing");
+const gatewaySegment = graph.links.find((link) => link.kind === "direct" && link.source === "host:api.example.test" && link.target === "ip:10.42.1.1");
+const gatewaySegmentTooltip = option.tooltip.formatter({ dataType: "edge", data: gatewaySegment });
+assert(
+  gatewaySegmentTooltip.includes("Full route to final address") &&
+  gatewaySegmentTooltip.includes("10.42.1.1") &&
+  gatewaySegmentTooltip.includes("203.0.113.60") &&
+  gatewaySegmentTooltip.includes("155.212.204.7"),
+  "gateway ingress tooltip does not identify the complete route and final Internet address"
+);
+assert(graph.links.some((link) => link.kind === "topology" && link.topologyRole === "public-egress" && link.source === "ip:10.42.1.1" && link.target === "host:public-agent-01"), "gateway public-egress topology link is missing");
 assert(!graph.data.some((node) => node.id === "ip:172.19.0.17"), "local Docker endpoint must be merged into its observer host");
+
+const nodeGraphicPaths = graph.data.map(() => ({
+  zlevel: 0,
+  z: 0,
+  z2: 0,
+  redraws: 0,
+  markRedraw() { this.redraws += 1; },
+}));
+const edgeGraphicGroups = graph.links.map(() => ({
+  zlevel: 5,
+  z: 5,
+  z2: 5,
+  redraws: 0,
+  child: {
+    zlevel: 5,
+    z: 5,
+    z2: 5,
+    redraws: 0,
+    markRedraw() { this.redraws += 1; },
+  },
+  markRedraw() { this.redraws += 1; },
+  traverse(callback) { callback(this.child); },
+}));
+chart.model = {
+  getSeriesById: (seriesID) => seriesID === graph.id
+    ? [{
+      getData: () => ({
+        eachItemGraphicEl: (callback) => {
+          nodeGraphicPaths.forEach((symbolPath) => callback({
+            getSymbolPath: () => symbolPath,
+          }));
+        },
+      }),
+      getEdgeData: () => ({
+        eachItemGraphicEl: (callback) => edgeGraphicGroups.forEach(callback),
+      }),
+    }]
+    : [],
+};
+chart.handlers.finished();
+assert(
+  nodeGraphicPaths.every((symbolPath) =>
+    symbolPath.zlevel === 10 &&
+    symbolPath.z === 10 &&
+    symbolPath.z2 === 1000 &&
+    symbolPath.redraws === 1
+  ) &&
+    edgeGraphicGroups.every((edgeGroup) =>
+      edgeGroup.zlevel === 0 &&
+      edgeGroup.z === 0 &&
+      edgeGroup.z2 === 0 &&
+      edgeGroup.child.zlevel === 0 &&
+      edgeGroup.child.z === 0 &&
+      edgeGroup.child.z2 === 0
+    ) &&
+    chart.zrRefreshes.length === 1,
+  "node symbols were not raised above route lines and arrows"
+);
+
+chart.actions.length = 0;
+chart.handlers.mouseover({
+  dataType: "edge",
+  data: gatewaySegment,
+  event: { offsetX: ag.x, offsetY: ag.y },
+});
+const redirectedNodeTip = chart.actions.find((action) => action.type === "showTip");
+assert(
+  redirectedNodeTip?.dataType === "node" &&
+    redirectedNodeTip.dataIndex === graph.data.indexOf(ag),
+  "an edge below a node captured hover instead of redirecting it to the node"
+);
+chart.zrHandlers.globalout();
+
+chart.actions.length = 0;
+chart.updates.length = 0;
+chart.handlers.mouseover({ dataType: "node", data: ag });
+const nodeEdgeHighlight = chart.actions.find((action) =>
+  action.type === "highlight" && action.batch?.[0]?.dataType === "edge"
+);
+const highlightedLinkIDs = (nodeEdgeHighlight?.batch ?? [])
+  .map((item) => graph.links[item.dataIndex].id);
+assert(
+  highlightedLinkIDs.includes("direct:ip:10.42.1.1:host:public-agent-01") &&
+  highlightedLinkIDs.includes("direct:host:public-agent-01:ip:155.212.204.7"),
+  "cyan-node hover did not highlight route segments after the gateway"
+);
+const nodeHighlight = chart.actions.find((action) =>
+  action.type === "highlight" && action.batch?.[0]?.dataType === "node"
+);
+const highlightedNodeIDs = (nodeHighlight?.batch ?? [])
+  .map((item) => graph.data[item.dataIndex].id);
+assert(
+  highlightedNodeIDs.includes("ip:155.212.204.7") && graph.emphasis.label.show === true,
+  "cyan-node hover did not reveal the final Internet endpoint label"
+);
+assert(chart.updates.length === 0, "cyan-node hover performed an expensive full setOption update");
+chart.zrHandlers.globalout();
+assert(chart.actions.some((action) => action.type === "downplay"), "cyan-node route highlight was not cleared after leaving the chart");
+
+chart.actions.length = 0;
+chart.handlers.mouseover({
+  seriesType: "graph",
+  dataIndex: graph.data.indexOf(ag),
+  data: { role: "behind-gateway" },
+  name: ag.name,
+});
+const businessChartsNodeAction = chart.actions.find((action) =>
+  action.type === "highlight" && action.batch?.[0]?.dataType === "edge"
+);
+const businessChartsNodeLinkIDs = (businessChartsNodeAction?.batch ?? [])
+  .map((item) => graph.links[item.dataIndex].id);
+assert(
+  businessChartsNodeLinkIDs.includes("direct:ip:10.42.1.1:host:public-agent-01") &&
+  businessChartsNodeLinkIDs.includes("direct:host:public-agent-01:ip:155.212.204.7"),
+  "Business Charts node event without dataType/id did not highlight the full originated route"
+);
+chart.zrHandlers.globalout();
+
+chart.actions.length = 0;
+chart.updates.length = 0;
+chart.handlers.mouseover({ dataType: "edge", data: gatewaySegment });
+const edgeRouteAction = chart.actions.find((action) =>
+  action.type === "highlight" && action.batch?.[0]?.dataType === "edge"
+);
+const edgeRouteLinkIDs = (edgeRouteAction?.batch ?? [])
+  .map((item) => graph.links[item.dataIndex].id);
+assert(
+  edgeRouteLinkIDs.includes("direct:ip:10.42.1.1:host:public-agent-01") &&
+  edgeRouteLinkIDs.includes("direct:host:public-agent-01:ip:155.212.204.7"),
+  "source-to-gateway edge hover did not render its downstream arrows"
+);
+const edgeNodeAction = chart.actions.find((action) =>
+  action.type === "highlight" && action.batch?.[0]?.dataType === "node"
+);
+const edgeRouteNodeIDs = (edgeNodeAction?.batch ?? [])
+  .map((item) => graph.data[item.dataIndex].id);
+assert(
+  edgeRouteNodeIDs.includes("ip:10.42.1.1") &&
+  edgeRouteNodeIDs.includes("host:public-agent-01") &&
+  edgeRouteNodeIDs.includes("ip:155.212.204.7"),
+  "source-to-gateway edge hover did not highlight downstream gateway, egress, and destination nodes"
+);
+assert(
+  graph.emphasis.label.show === true &&
+  graph.data.find((node) => node.id === "ip:155.212.204.7").emphasis.itemStyle.shadowBlur === 14,
+  "source-to-gateway edge hover did not reveal the destination label"
+);
+assert(chart.updates.length === 0, "edge hover performed an expensive full setOption update");
+assert(
+  gatewaySegment.emphasis.focus.edge
+    .map((index) => graph.links[index].id)
+    .includes("direct:host:public-agent-01:ip:155.212.204.7") &&
+  gatewaySegment.emphasis.focus.node
+    .map((index) => graph.data[index].id)
+    .includes("ip:155.212.204.7"),
+  "source-to-gateway edge does not carry the complete route focus used for fast dimming"
+);
 
 const directTooltip = option.tooltip.formatter({ dataType: "edge", data: agToCore });
 assert(directTooltip.includes("tcp:443") && directTooltip.includes("tcp:80"), "direct arrow tooltip lost grouped flow details");
+assert(
+  option.tooltip.extraCssText.includes("max-height:45vh") &&
+  option.tooltip.extraCssText.includes("max-width:min(520px,45vw)"),
+  "tooltip must be size-limited so it cannot cover the map"
+);
+const tooltipBelowCursor = option.tooltip.position(
+  [100, 100],
+  {},
+  null,
+  null,
+  { contentSize: [300, 240], viewSize: [1600, 800] }
+);
+const tooltipNearEdge = option.tooltip.position(
+  [1500, 740],
+  {},
+  null,
+  null,
+  { contentSize: [500, 700], viewSize: [1600, 800] }
+);
+assert(
+  tooltipBelowCursor[0] > 100 && tooltipBelowCursor[1] > 100,
+  "tooltip was not positioned below and to the right of the cursor"
+);
+assert(
+  tooltipNearEdge[0] < 1500 && tooltipNearEdge[1] < 740,
+  "tooltip did not flip away from the chart edge"
+);
 const inferredTooltip = option.tooltip.formatter({ dataType: "edge", data: inferredLinks[0] });
 assert(inferredTooltip.includes("Inferred multi-host path") && inferredTooltip.includes("nginx"), "inferred route tooltip is incomplete");
 const hostTooltip = option.tooltip.formatter({ dataType: "node", data: graph.data.find((node) => node.id === "host:edge-agent-01") });
 assert(hostTooltip.includes("Debian GNU/Linux") && hostTooltip.includes("Open ports") && hostTooltip.includes("eth0") && hostTooltip.includes("MTU 1500") && hostTooltip.includes("Disks"), "host tooltip is missing collected parameters");
+const serializedHostNode = {
+  ...graph.data.find((node) => node.id === "host:edge-agent-01"),
+  host: { interfaces: {}, disks: {} },
+};
+const serializedHostTooltip = option.tooltip.formatter({ dataType: "node", data: serializedHostNode });
+assert(
+  serializedHostTooltip.includes("eth0") && serializedHostTooltip.includes("Disks"),
+  "host tooltip did not recover canonical Map data after ECharts serialized the node"
+);
+const identityTooltip = option.tooltip.formatter({ dataType: "node", data: ag });
+assert(identityTooltip.includes("Host ID: app-agent-01") && identityTooltip.includes("DNS name: api.example.test"), "host tooltip does not distinguish local ID from reverse DNS");
+const gatewayTooltip = option.tooltip.formatter({ dataType: "node", data: graph.data.find((node) => node.id === "ip:10.42.1.1") });
+assert(gatewayTooltip.includes("Routes") && gatewayTooltip.includes("0.0.0.0/0"), "gateway tooltip is missing route-table evidence");
 
 const noisyFlows = Array.from({ length: 40 }, (_, index) => flow({
   observer: "edge-agent-01",
@@ -191,7 +564,7 @@ const noisyContext = {
         frame("A", [...flows, ...noisyFlows]), frame("B", [...transmit, ...noisyTransmit]),
         frame("C", hosts), frame("D", systems), frame("E", memoryTotal), frame("F", memoryAvailable),
         frame("G", diskTotal), frame("H", diskAvailable), frame("I", interfaces), frame("J", listeners),
-        frame("K", inferredPaths), frame("L", inferredTransmit),
+        frame("K", inferredPaths), frame("L", inferredTransmit), frame("M", gateways), frame("N", identities),
       ],
     },
   },
@@ -199,13 +572,13 @@ const noisyContext = {
 const noisyOption = new Function("context", panel.options.getOption)(noisyContext);
 const noisyGraph = noisyOption.series[0];
 const noisyExternal = noisyGraph.data.filter((node) => node.tier === "unmanaged-external");
-assert(noisyExternal.length === 41, `expected all 41 unmanaged external nodes, got ${noisyExternal.length}`);
+assert(noisyExternal.length === 42, `expected all 42 unmanaged external nodes, got ${noisyExternal.length}`);
 assert(!noisyExternal.some((node) => node.aggregateExternal), "external endpoints must not be aggregated");
 assert(
   noisyExternal.every((node) => node.label?.show === false),
   `external endpoint labels must be hover-only: ${JSON.stringify(noisyExternal.map((node) => ({ id: node.id, label: node.label })))}`
 );
-assert(new Set(noisyExternal.map((node) => `${node.x}|${node.y}`)).size === 41, "external endpoints overlap at identical positions");
+assert(new Set(noisyExternal.map((node) => `${node.x}|${node.y}`)).size === 42, "external endpoints overlap at identical positions");
 assert(new Set(noisyExternal.map((node) => node.y)).size > 1, "external endpoints were not split across rows");
 assert(noisyExternal.every((node) => Number.isFinite(node.x) && Number.isFinite(node.y)), "external endpoint coordinates are invalid");
 assert(
@@ -216,9 +589,97 @@ assert(noisyGraph.edgeLabel.show === false && noisyGraph.emphasis.edgeLabel.show
 assert(noisyGraph.roam === true && noisyGraph.scaleLimit.max >= 6, "network map zoom is not enabled");
 assert(noisyGraph.label.formatter({ data: noisyGraph.data.find((node) => node.id === "host:edge-agent-01") }) === "edge-agent-01", "agent labels must stay compact");
 
-assert(option.legend.data.join("|") === "Internal|External|Mixed", "legend must expose only the three supported zones");
-assert(option.graphic.some((item) => item.type === "line"), "network split divider is missing");
-assert(panel.targets[0].expr.includes("gateway_ip") && panel.targets[0].expr.includes("source_company_public") && panel.targets[10].expr.includes("inferred_path"), "dashboard queries omit route or company network data");
+const expandingSubnetFlows = Array.from({ length: 18 }, (_, index) => {
+  const subnetIndex = 20 + Math.floor(index / 6);
+  const hostIndex = 10 + index % 6;
+  return flow({
+    observer: "app-agent-01",
+    source_host: "api.example.test",
+    source_ip: "10.42.1.58",
+    source_process: "worker",
+    target_host: `ip:10.200.${subnetIndex}.${hostIndex}`,
+    target_ip: `10.200.${subnetIndex}.${hostIndex}`,
+    target_zone: "internal",
+    target_subnet: `10.200.${subnetIndex}.0/24`,
+    target_process: "service",
+    target_port: String(8000 + index),
+    gateway_host: "10.42.1.1",
+    gateway_ip: "10.42.1.1",
+    gateway_zone: "internal",
+    gateway_subnet: "10.42.1.0/24",
+    gateway_interface: "eth0",
+    Value: 1,
+  });
+});
+const expandingContext = {
+  ...context,
+  panel: {
+    ...context.panel,
+    data: {
+      series: [
+        frame("A", [...flows, ...expandingSubnetFlows]),
+        frame("B", [
+          ...transmit,
+          ...expandingSubnetFlows.map((row) => ({ ...row, Value: 1000 })),
+        ]),
+        frame("C", hosts), frame("D", systems), frame("E", memoryTotal), frame("F", memoryAvailable),
+        frame("G", diskTotal), frame("H", diskAvailable), frame("I", interfaces), frame("J", listeners),
+        frame("K", inferredPaths), frame("L", inferredTransmit), frame("M", gateways), frame("N", identities),
+      ],
+    },
+  },
+};
+const expandingGraph = new Function("context", panel.options.getOption)(expandingContext).series[0];
+const expandingSubnetBounds = [];
+for (const subnet of ["10.200.20.0/24", "10.200.21.0/24", "10.200.22.0/24"]) {
+  const members = expandingGraph.data
+    .filter((node) => node.subnetGroup === subnet)
+    .sort((left, right) => left.y - right.y || left.x - right.x);
+  assert(members.length === 6, `expected six growing members in ${subnet}`);
+  assert(
+    new Set(members.map((node) => node.x)).size > 1 &&
+      new Set(members.map((node) => node.y)).size > 1,
+    `cyan nodes in ${subnet} were not placed as a compact graph`
+  );
+  assert(
+    new Set(members.map((node) => node.gatewayTree)).size === 1 &&
+      members.every((member) => member.parentGateway === "ip:10.42.1.1"),
+    `cyan nodes in ${subnet} were not attached to one gateway tree`
+  );
+  expandingSubnetBounds.push({
+    minX: Math.min(...members.map((node) => node.x)),
+    maxX: Math.max(...members.map((node) => node.x)),
+  });
+}
+assert(
+  expandingSubnetBounds.slice(1).every((bounds, index) =>
+    bounds.minX > expandingSubnetBounds[index].maxX
+  ),
+  "neighboring cyan subnet graphs overlap horizontally"
+);
+const expandingGateways = expandingGraph.data.filter((node) => node.isGateway);
+assert(
+  new Set(expandingGateways.map((gateway) => gateway.y)).size === 1,
+  "new cyan nodes moved blue gateways out of their horizontal row"
+);
+const firstExpandingGateway = expandingGraph.data.find((node) => node.id === "ip:10.42.1.1");
+const firstGatewayTreeMembers = expandingGraph.data.filter((node) =>
+  node.role === "behind-gateway" &&
+  node.gatewayTree === firstExpandingGateway.gatewayTree
+);
+const treeMinX = Math.min(...firstGatewayTreeMembers.map((node) => node.x));
+const treeMaxX = Math.max(...firstGatewayTreeMembers.map((node) => node.x));
+assert(
+  firstExpandingGateway.x >= treeMinX &&
+    firstExpandingGateway.x <= treeMaxX &&
+    firstGatewayTreeMembers.every((member) => member.y > firstExpandingGateway.y),
+  "gateway is not centered above its cyan subnet graph"
+);
+
+assert(option.legend.data.join("|") === "Unknown external|External agent|Company external|Gateway|Behind gateway", "legend must expose the five requested topology classes");
+assert(!option.graphic.some((item) => item.type === "line"), "tier divider lines must be removed");
+assert(!option.graphic.some((item) => /UNMANAGED|EXTERNAL AGENTS|COMPANY EXTERNAL|GATEWAYS AND SUBNETS/.test(item.style?.text ?? "")), "tier captions must be removed");
+assert(panel.targets[0].expr.includes("gateway_ip") && panel.targets[0].expr.includes("source_company_public") && panel.targets[10].expr.includes("inferred_path") && panel.targets[12].expr.includes("gateway_info") && panel.targets[13].expr.includes("agent_info"), "dashboard queries omit route, company network, or host identity data");
 
 const repeatedGraph = new Function("context", panel.options.getOption)(context).series[0];
 assert(

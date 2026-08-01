@@ -35,17 +35,14 @@ function target(refId, expr) {
   };
 }
 
-const flowLabels = "observer, observer_name, source_id, source_host, source_ip, source_company_public, source_local, source_zone, source_subnet, source_process, target_id, target_host, target_ip, target_company_public, target_local, target_zone, target_subnet, target_process, protocol, target_port, gateway_host, gateway_ip, gateway_zone, gateway_subnet, gateway_interface";
-const pathLabels = "observer, observer_name, path_id, source_id, source_host, source_ip, source_zone, source_subnet, via_id, via_host, via_ingress_ip, via_egress_ip, via_zone, via_subnet, target_id, target_host, target_ip, target_zone, target_subnet, process, confidence, ingress_protocol, ingress_port, egress_protocol, egress_port";
+const flowLabels = "observer, observer_name, source_id, source_host, source_ip, source_company_public, source_local, source_zone, source_subnet, target_id, target_host, target_ip, target_company_public, target_local, target_zone, target_subnet, gateway_host, gateway_ip, gateway_zone, gateway_subnet, gateway_interface";
 const hostFilter = '{host=~"${host:pipe}"}';
 const observerFilter = '{observer=~"${host:pipe}"}';
 const flowFilter = '{observer=~"${host:pipe}",protocol=~"${protocol:regex}"}';
-const pathFilter = '{observer=~"${host:pipe}",ingress_protocol=~"${protocol:regex}",egress_protocol=~"${protocol:regex}"}';
 const workstationFilter = '{host=~"${host:pipe}",vantage=~"(?i).*(pc|workstation|desktop|client).*"}';
-const recentPaths = `(time() - max by (observer, path_id) (dnsnetscapeatlas_inferred_path_last_seen_timestamp_seconds${pathFilter})) < 3600`;
 
 panel.title = "Infrastructure routing and workstation access";
-panel.description = "Documentation-style routing map: workstation vantage and Internet entry points → public edge → gateways → CIDR network zones → servers. Green/red/amber routes are read-only HTTP/TCP probe evidence from a workstation vantage; a failed probe means access was not confirmed for that endpoint, not that the whole server is down. Stable IDs remain identities and display host names may repeat.";
+panel.description = "Company-only infrastructure map: workstation vantage, confirmed company public addresses, observed gateways, and managed servers. Unknown Internet peers, unresolved names, and CIDR overlays are intentionally excluded. One line represents one infrastructure pair; directions, aggregated rates, and probe evidence are available on hover.";
 const previousMapBottom = Number(panel.gridPos?.y ?? 3) + Number(panel.gridPos?.h ?? 16);
 const desiredMapHeight = 24;
 const mapHeightDelta = Math.max(0, desiredMapHeight - Number(panel.gridPos?.h ?? 0));
@@ -59,8 +56,8 @@ if (mapHeightDelta > 0) {
 }
 panel.options.getOption = normalizeNewlines(fs.readFileSync(mapPath, "utf8")).trimEnd();
 panel.targets = [
-  target("A", `max by (${flowLabels}) (dnsnetscapeatlas_flow_active_connections${flowFilter})`),
-  target("B", `max by (${flowLabels}) (dnsnetscapeatlas_flow_transmit_bits_per_second${flowFilter})`),
+  target("A", `sum by (${flowLabels}) (dnsnetscapeatlas_flow_active_connections${flowFilter})`),
+  target("B", `sum by (${flowLabels}) (dnsnetscapeatlas_flow_transmit_bits_per_second${flowFilter})`),
   target("C", `max by (ip, host, host_name, zone, interface, cidr, subnet, company_public) (dnsnetscapeatlas_host_ip_info${hostFilter})`),
   target("D", `max by (host, host_name, os_name, os_version, kernel, architecture) (dnsnetscapeatlas_host_system_info${hostFilter})`),
   target("E", `max by (host, host_name) (dnsnetscapeatlas_host_memory_total_bytes${hostFilter})`),
@@ -69,8 +66,6 @@ panel.targets = [
   target("H", `max by (host, host_name, device, mount_point, filesystem) (dnsnetscapeatlas_host_disk_available_bytes${hostFilter})`),
   target("I", `max by (host, host_name, interface, mac_address, mtu, flags) (dnsnetscapeatlas_network_interface_info${hostFilter})`),
   target("J", `max by (host, host_name, bind_ip, port, process, protocol) (dnsnetscapeatlas_listener_info${hostFilter})`),
-  target("K", `max by (${pathLabels}) (dnsnetscapeatlas_inferred_path_active_connections${pathFilter}) and on (observer, path_id) (${recentPaths})`),
-  target("L", `max by (${pathLabels}) (dnsnetscapeatlas_inferred_path_transmit_bits_per_second${pathFilter}) and on (observer, path_id) (${recentPaths})`),
   target("M", `max by (observer, observer_name, gateway_host, gateway_ip, gateway_zone, gateway_subnet, gateway_interface, destination_subnet, route_metric) (dnsnetscapeatlas_gateway_info${observerFilter})`),
   target("N", `max by (host, host_id, host_name, zone) (dnsnetscapeatlas_agent_info${hostFilter})`),
   target("O", `max by (host, host_name, cpu_model, virtualization, container) (dnsnetscapeatlas_host_hardware_info${hostFilter})`),

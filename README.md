@@ -491,13 +491,13 @@ sudo grafana cli plugins install volkovlabs-echarts-panel
 sudo systemctl restart grafana-server
 ```
 
-The Infrastructure routing and workstation access map follows the documentation
-layout from left to right:
+The Infrastructure routing and workstation access map is deliberately limited
+to company infrastructure and reads from left to right:
 
-1. The workstation/probe vantage and compact Internet entry points.
-2. Public or edge hosts.
-3. A dedicated routing/transit column with agentless gateways.
-4. Dashed CIDR containers with their server cards.
+1. The workstation/probe vantage.
+2. Confirmed company public addresses and published service entry points.
+3. Observed agentless gateways.
+4. Managed servers, grouped by CIDR without background zone overlays.
 
 Set the workstation agent's `discovery.vantage` to a stable name containing
 `pc`, `workstation`, `desktop`, or `client`; `corp-pc` is the recommended value.
@@ -505,24 +505,35 @@ This is an explicit metric label, not a hostname heuristic. DNS and HTTP probes
 continue to bypass the workstation hosts file.
 
 The map overlays read-only `site_probe_reachable` and `tcp_probe_success`
-evidence from that vantage. Green means the endpoint was reached, red dashed
-means the probe did not confirm access, and amber means the route contains both
-successful and failed endpoint/port results. A red route does not claim that
-the whole machine is down. Route evidence is dated by the vantage's
+evidence from that vantage. A configured probe's resolved public address is a
+monitored company-service entry point; arbitrary external socket peers and
+DNS-unresolved names are never materialized as topology nodes. Green means the
+endpoint was reached, red dashed means the probe did not confirm access, and
+amber means the pair contains both successful and failed endpoint/port results.
+A red line does not claim that the whole machine is down. Route evidence is dated by the vantage's
 `discovery_timestamp_seconds`: observations below 10 minutes old remain
 current for the default five-minute discovery cycle; older or undated evidence
 is grey and dotted instead of being presented as a current access result.
-Agent-card freshness is independent and uses the snapshot timestamp: the dot is
-green below 3 minutes, amber below 10 minutes, red when older, and grey when no
-timestamp is available.
+Agent-card freshness remains available in the host tooltip from the snapshot
+timestamp. It is not rendered as another colored point on the topology.
 
-Each populated internal CIDR is a first-class network-zone card. Placement
-therefore reads `gateway -> CIDR zone -> server`, rather than attaching a CIDR
-caption to an arbitrary first server. Cards retain distinct subnet accents and
-the map keeps fixed deterministic coordinates while supporting zoom and pan.
+Public addresses are accepted from the authoritative `company_public` metric,
+from a global address on a non-virtual interface of a managed non-workstation
+host, or from an explicitly configured HTTP/TCP target. VPN/tunnel addresses
+are excluded from automatic public-address classification. Gateway-to-public
+links require concrete flow/probe evidence or a managed public interface whose
+observer and default-route interface match that gateway. If the mapping is not
+known, the route stops at the gateway; the renderer never invents a direct
+gateway-to-Internet edge.
+
+CIDR remains an attribute, color accent, tooltip field, and deterministic
+layout group. It is not rendered as a large background node. The map emits at
+most one line for each pair of company objects and shows direction, aggregated
+traffic, and probe evidence only on hover. Arrowheads and inferred-path queries
+are intentionally omitted from the overview to keep large installations fast.
 
 Hovering a host displays OS, memory, disks, interfaces, and listeners. Hovering
-an arrow displays the complete route to its final address in addition to
+a line displays the available direction, route, traffic, and probe evidence in addition to
 protocol, port, processes, traffic, and the selected gateway. Hovering a server
 card highlights every observed route that originated from it, including all
 segments after the gateway, and reveals the final external IP labels. The

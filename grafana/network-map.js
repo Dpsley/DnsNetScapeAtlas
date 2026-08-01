@@ -636,12 +636,61 @@ for (const host of hostsByIdentity.values()) {
     ? classifiedAddresses
     : host.addresses;
   const zones = new Set(classifiedAddresses.map((address) => address.zone));
+  // A global address assigned to a real interface of a managed, non-workstation
+  // host is company infrastructure even when older agents did not yet mark it
+  // through networks.company-public. VPN/tunnel addresses are deliberately
+  // excluded by placementAddresses above.
+  for (const address of classifiedAddresses) {
+    if (!host.isWorkstation && address.zone === "external" && !address.companyPublic) {
+      address.companyPublic = true;
+      address.companyPublicSource = "managed-interface";
+    } else if (address.companyPublic) {
+      address.companyPublicSource = "configured";
+    }
+  }
   host.companyPublic = classifiedAddresses.some((address) => address.companyPublic);
+  host.publicAddresses = classifiedAddresses.filter((address) => address.companyPublic);
   host.hasExternalAddress = classifiedAddresses.some((address) => address.zone === "external");
   host.zone = zones.has("internal") && zones.has("external")
     ? "mixed"
     : zones.has("external") ? "external" : "internal";
   host.primaryAddress = choosePrimaryAddress(primaryAddresses, host.zone);
+}
+
+// HTTP/TCP targets are explicitly configured discovery scope. Their resolved
+// public addresses may be shown as monitored company service entry points, but
+// arbitrary Internet peers seen only in sockets are never admitted to the map.
+const monitoredPublicTargets = new Map();
+for (const row of rowsFor("Y", "resolved_ip")) {
+  const ip = text(cell(row, "resolved_ip"), "");
+  if (ip && !isInternalIP(ip)) {
+    const names = monitoredPublicTargets.get(ip) ?? new Set();
+    names.add(text(cell(row, "domain") || cell(row, "site"), ip));
+    monitoredPublicTargets.set(ip, names);
+  }
+}
+for (const row of rowsFor("Z", "target_address")) {
+  const ip = text(cell(row, "target_address"), "");
+  if (ip && !isInternalIP(ip)) {
+    const names = monitoredPublicTargets.get(ip) ?? new Set();
+    names.add(text(cell(row, "domain") || cell(row, "target_name"), ip));
+    monitoredPublicTargets.set(ip, names);
+  }
+}
+
+function isCompanyInfrastructureEndpoint(ip, hostname, companyPublic = false, stableIdentity = "") {
+  if (!ip) {
+    return false;
+  }
+  if (isInternalIP(ip) || companyPublic || monitoredPublicTargets.has(ip)) {
+    return true;
+  }
+  if (uniqueHostForIP(ip) || hostForReference(hostname)) {
+    return true;
+  }
+  // Unknown peers are emitted as ip:<address>. Any other stable identity comes
+  // from the configured company host registry or an Atlas agent identity.
+  return Boolean(stableIdentity) && !stableIdentity.toLowerCase().startsWith("ip:");
 }
 
 const nodesByID = new Map();
@@ -740,6 +789,11 @@ function ensureEndpointNode(
     });
     if (explicitHost && ip && !explicitHost.addresses.some((address) => address.ip === ip)) {
       const normalizedZone = normalizeZone(zone, ip);
+      const registeredCompanyPublic = companyPublic || (
+        normalizedZone === "external" &&
+        stableIdentity &&
+        !stableIdentity.toLowerCase().startsWith("ip:")
+      );
       const reportedSubnet = text(subnet, normalizedZone === "internal" ? "private" : "");
       const normalizedSubnet = normalizedZone === "internal" && reportedSubnet === "private"
         ? fallbackPrivateSubnet(ip)
@@ -751,12 +805,12 @@ function ensureEndpointNode(
         subnetInferred: normalizedZone === "internal" && reportedSubnet === "private",
         zone: normalizedZone,
         interface: "observed",
-        companyPublic,
+        companyPublic: registeredCompanyPublic,
       };
       explicitHost.addresses.push(address);
       explicitHost.primaryAddress = explicitHost.primaryAddress ?? address;
       explicitHost.zone = explicitHost.zone || normalizedZone;
-      explicitHost.companyPublic = explicitHost.companyPublic || companyPublic;
+      explicitHost.companyPublic = explicitHost.companyPublic || registeredCompanyPublic;
       registerHostIP(ip, explicitHost);
     }
   }
@@ -945,6 +999,20 @@ function ensureFlowNodes(row) {
   if (!sourceIP || !targetIP) {
     return null;
   }
+  const sourceCompanyPublic = isTrue(cell(row, "source_company_public"));
+  const targetCompanyPublic = isTrue(cell(row, "target_company_public"));
+  const sourceIdentity = text(cell(row, "source_id"), "");
+  const targetIdentity = text(cell(row, "target_id"), "");
+  if (
+    !isCompanyInfrastructureEndpoint(
+      sourceIP, cell(row, "source_host"), sourceCompanyPublic, sourceIdentity
+    ) ||
+    !isCompanyInfrastructureEndpoint(
+      targetIP, cell(row, "target_host"), targetCompanyPublic, targetIdentity
+    )
+  ) {
+    return null;
+  }
   const observer = text(cell(row, "observer"));
   const sourceNode = ensureEndpointNode(
     sourceIP,
@@ -953,8 +1021,8 @@ function ensureFlowNodes(row) {
     cell(row, "source_subnet"),
     observer,
     isTrue(cell(row, "source_local")),
-    isTrue(cell(row, "source_company_public")),
-    text(cell(row, "source_id"), "")
+    sourceCompanyPublic || monitoredPublicTargets.has(sourceIP),
+    sourceIdentity
   );
   const targetNode = ensureEndpointNode(
     targetIP,
@@ -963,8 +1031,8 @@ function ensureFlowNodes(row) {
     cell(row, "target_subnet"),
     observer,
     isTrue(cell(row, "target_local")),
-    isTrue(cell(row, "target_company_public")),
-    text(cell(row, "target_id"), "")
+    targetCompanyPublic || monitoredPublicTargets.has(targetIP),
+    targetIdentity
   );
   const gatewayIP = text(cell(row, "gateway_ip"), "");
   const gatewayNode = gatewayIP
@@ -1029,12 +1097,25 @@ function recordReachability(row, kind) {
       : cell(row, "target_name") || cell(row, "domain"),
     targetIP || "unresolved"
   );
-  const canonicalTargetNode = targetIP
-    ? ensureEndpointNode(targetIP, targetName, "", "", observer)
-    : null;
-  const targetNode = targetIP
-    ? ensureObservedAddressEndpoint(canonicalTargetNode, targetIP)
-    : ensureUnresolvedProbeEndpoint(observer, targetName);
+  // DNS failures remain available in the site-health dashboard, but an
+  // unresolved name is not an infrastructure object and must not become a red
+  // topology node.
+  if (!targetIP) {
+    return;
+  }
+  const monitoredPublic = !isInternalIP(targetIP);
+  const canonicalTargetNode = ensureEndpointNode(
+    targetIP,
+    targetName,
+    monitoredPublic ? "external" : "internal",
+    "",
+    observer,
+    false,
+    monitoredPublic
+  );
+  canonicalTargetNode.monitoredPublicService = monitoredPublic;
+  canonicalTargetNode.companyPublic = canonicalTargetNode.companyPublic || monitoredPublic;
+  const targetNode = ensureObservedAddressEndpoint(canonicalTargetNode, targetIP);
   if (sourceNode.id === targetNode.id) {
     return;
   }
@@ -1060,7 +1141,7 @@ function recordReachability(row, kind) {
     sourceNode,
     targetNode,
     kind,
-    success: Boolean(targetIP) && number(row.__value) > 0,
+    success: number(row.__value) > 0,
     protocol: kind === "http" ? text(cell(row, "scheme"), "http") : "tcp",
     port: text(
       kind === "http" ? cell(row, "port") : cell(row, "target_port"),
@@ -1071,7 +1152,7 @@ function recordReachability(row, kind) {
     targetIP,
     targetZone,
     targetSubnet,
-    unresolved: !targetIP,
+    unresolved: false,
     sourceFreshness: timestampFreshness(discoveryTimestamp),
     snapshotTimestamp,
     observedAgeSeconds,
@@ -1180,31 +1261,25 @@ for (const row of flowRows) {
       gatewayNode = preferredGatewayForSubnet(targetNode.subnet, observer);
     }
   }
-  const crossesUnmanagedExternalBoundary =
-    (sourceNode.zone === "internal" && targetNode.zone === "external" && !targetNode.companyPublic) ||
-    (sourceNode.zone === "external" && !sourceNode.companyPublic && targetNode.zone === "internal");
-  const egressNode = crossesUnmanagedExternalBoundary && companyEgressNodes.length === 1
-    ? companyEgressNodes[0]
-    : null;
   const gatewayRoute = gatewayNode?.gatewayRoutes?.find((route) =>
     route.observer === observer && (route.destinationSubnet === "0.0.0.0/0" || route.destinationSubnet === "::/0")
   ) ?? gatewayNode?.gatewayRoutes?.find((route) => route.observer === observer);
   const flow = {
-    protocol: text(cell(row, "protocol")).toLowerCase(),
-    targetPort: text(cell(row, "target_port")),
-    sourceProcess: text(cell(row, "source_process"), "unknown"),
-    targetProcess: text(cell(row, "target_process"), "unknown"),
+    protocol: text(cell(row, "protocol"), "all protocols").toLowerCase(),
+    targetPort: text(cell(row, "target_port"), "all ports"),
+    sourceProcess: text(cell(row, "source_process"), "aggregated"),
+    targetProcess: text(cell(row, "target_process"), "aggregated"),
     observer,
     active: number(row.__value),
     transmitBPS: transmitByFlow.get(metricKey(row, flowLabelNames)) ?? 0,
     gatewayIP: gatewayNode?.ip ?? "",
     gatewayInterface: text(cell(row, "gateway_interface"), gatewayRoute?.interface ?? ""),
-    egressPublicIP: egressNode?.ip ?? "",
+    egressPublicIP: sourceNode.companyPublic
+      ? sourceNode.ip
+      : targetNode.companyPublic ? targetNode.ip : "",
     routeOriginID: sourceNode.id,
   };
-  const chain = sourceNode.zone === "external" && targetNode.zone === "internal"
-    ? [sourceNode, egressNode, gatewayNode, targetNode]
-    : [sourceNode, gatewayNode, egressNode, targetNode];
+  const chain = [sourceNode, gatewayNode, targetNode];
   const uniqueChain = [];
   for (const node of chain) {
     if (node && !uniqueChain.some((candidate) => candidate.id === node.id)) {
@@ -1285,18 +1360,30 @@ for (const row of rowsFor("K", "path_id")) {
   if (!pathID) {
     continue;
   }
+  const sourceIP = text(cell(row, "source_ip"), "");
+  const sourceIdentity = text(cell(row, "source_id"), "");
+  const targetIP = text(cell(row, "target_ip"), "");
+  const targetIdentity = text(cell(row, "target_id"), "");
+  const viaIngressIP = text(cell(row, "via_ingress_ip"), "");
+  const viaEgressIP = text(cell(row, "via_egress_ip"), viaIngressIP);
+  const viaIdentity = text(cell(row, "via_id"), "");
+  if (
+    !isCompanyInfrastructureEndpoint(sourceIP, cell(row, "source_host"), false, sourceIdentity) ||
+    !isCompanyInfrastructureEndpoint(viaIngressIP || viaEgressIP, cell(row, "via_host"), false, viaIdentity) ||
+    !isCompanyInfrastructureEndpoint(targetIP, cell(row, "target_host"), false, targetIdentity)
+  ) {
+    continue;
+  }
   const sourceNode = ensureEndpointNode(
-    text(cell(row, "source_ip"), ""),
+    sourceIP,
     cell(row, "source_host"),
     cell(row, "source_zone"),
     cell(row, "source_subnet"),
     "",
     false,
     false,
-    text(cell(row, "source_id"), "")
+    sourceIdentity
   );
-  const viaIngressIP = text(cell(row, "via_ingress_ip"), "");
-  const viaEgressIP = text(cell(row, "via_egress_ip"), viaIngressIP);
   const viaNode = ensureEndpointNode(
     viaIngressIP || viaEgressIP,
     cell(row, "via_host"),
@@ -1305,17 +1392,17 @@ for (const row of rowsFor("K", "path_id")) {
     "",
     false,
     false,
-    text(cell(row, "via_id"), "")
+    viaIdentity
   );
   const targetNode = ensureEndpointNode(
-    text(cell(row, "target_ip"), ""),
+    targetIP,
     cell(row, "target_host"),
     cell(row, "target_zone"),
     cell(row, "target_subnet"),
     "",
     false,
     false,
-    text(cell(row, "target_id"), "")
+    targetIdentity
   );
   const path = {
     pathID,
@@ -1435,19 +1522,19 @@ function applyDocumentCard(node, accentColor, width = 164) {
 for (const node of nodes) {
   if (node.isGateway) {
     node.role = "gateway";
-    node.category = 3;
+    node.category = 2;
     applyDocumentCard(node, NODE_COLORS.gateway, 176);
   } else if (node.host?.isWorkstation) {
     node.role = "workstation";
-    node.category = 5;
+    node.category = 0;
     applyDocumentCard(node, NODE_COLORS.workstation, 188);
   } else if (node.companyPublic) {
     node.role = "company-external";
-    node.category = 2;
+    node.category = 1;
     applyDocumentCard(node, NODE_COLORS.companyExternal);
   } else if (node.zone === "external" || node.zone === "mixed") {
     node.role = node.host ? "external-agent" : "unmanaged-external";
-    node.category = node.host ? 1 : 0;
+    node.category = 3;
     if (node.host) {
       applyDocumentCard(node, NODE_COLORS.externalAgent);
     } else {
@@ -1455,8 +1542,21 @@ for (const node of nodes) {
     }
   } else {
     node.role = "behind-gateway";
-    node.category = 4;
+    node.category = 3;
     applyDocumentCard(node, subnetColor(node.subnet));
+  }
+}
+
+for (let index = nodes.length - 1; index >= 0; index -= 1) {
+  const node = nodes[index];
+  if (
+    !node.isGateway &&
+    node.role !== "workstation" &&
+    (node.zone === "external" || node.zone === "mixed") &&
+    !node.companyPublic
+  ) {
+    nodes.splice(index, 1);
+    nodesByID.delete(node.id);
   }
 }
 
@@ -1478,13 +1578,15 @@ const networkZonesBySubnet = new Map();
 const zoneMembersBySubnet = new Map();
 for (const node of nodes.filter((candidate) => candidate.role === "behind-gateway")) {
   const subnet = node.subnet || "private";
+  node.subnetGroup = subnet;
   const members = zoneMembersBySubnet.get(subnet) ?? [];
   members.push(node);
   zoneMembersBySubnet.set(subnet, members);
 }
 
-for (const [subnet, members] of [...zoneMembersBySubnet.entries()]
-  .sort(([left], [right]) => compareSubnetNames(left, right))) {
+// CIDRs are layout metadata on server cards. They are intentionally not
+// materialized as large ECharts nodes or zone-member edges.
+for (const [subnet, members] of []) {
   members.sort((left, right) => left.id.localeCompare(right.id));
   const accent = subnetColor(subnet);
   const zoneNode = {
@@ -1583,7 +1685,50 @@ for (const workstation of nodes.filter((node) => node.role === "workstation" && 
   });
 }
 
-if (companyEgressNodes.length === 1) {
+for (const publicNode of nodes.filter((node) => node.companyPublic && node.host)) {
+  const observerID = publicNode.host.hostID;
+  const publicInterfaces = new Set(
+    (publicNode.host.publicAddresses ?? []).map((address) => address.interface).filter(Boolean)
+  );
+  const candidates = nodes.filter((node) => node.isGateway)
+    .flatMap((gateway) => (gateway.gatewayRoutes ?? [])
+      .filter((route) =>
+        route.observer === observerID &&
+        publicInterfaces.has(route.interface) &&
+        (route.destinationSubnet === "0.0.0.0/0" || route.destinationSubnet === "::/0")
+      )
+      .map((route) => ({ gateway, route })))
+    .sort((left, right) =>
+      left.route.routeMetric - right.route.routeMetric ||
+      left.gateway.id.localeCompare(right.gateway.id)
+    );
+  const mappedGateway = candidates[0]?.gateway;
+  if (!mappedGateway || mappedGateway.id === publicNode.id) {
+    continue;
+  }
+  links.push({
+    id: `topology:public-egress:${mappedGateway.id}:${publicNode.id}`,
+    kind: "topology",
+    topologyRole: "public-egress",
+    source: mappedGateway.id,
+    target: publicNode.id,
+    subnet: publicNode.ip,
+    active: 0,
+    transmitBPS: 0,
+    label: "confirmed public egress",
+    symbol: ["none", "none"],
+    lineStyle: {
+      color: NODE_COLORS.companyExternal,
+      opacity: 0.42,
+      type: "solid",
+      width: EDGE_WIDTH,
+    },
+  });
+}
+
+// Never create a global gateway-to-public cross-product. Public links are
+// added only by a concrete flow/probe or an interface/default-route mapping.
+if (false && companyEgressNodes.length === 1) {
   const publicEgress = companyEgressNodes[0];
   for (const gateway of nodes.filter((node) => node.isGateway)) {
     if (gateway.id === publicEgress.id) {
@@ -1643,8 +1788,6 @@ for (const observation of reachabilityObservations) {
     if (targetZoneNode) {
       chain.push(targetZoneNode);
     }
-  } else if (companyEgressNodes.length === 1) {
-    chain.push(companyEgressNodes[0]);
   }
   chain.push(targetNode);
 
@@ -1732,6 +1875,66 @@ for (const segment of reachabilitySegments.values()) {
   });
 }
 
+// Hard company-only invariant. A gateway is never allowed to point at an
+// external node unless that address is explicitly established as company
+// infrastructure. Unknown Internet peers and unresolved names never survive
+// into the graph, even when old Prometheus series are still retained.
+const infrastructureLinks = links.filter((link) => {
+  const source = nodesByID.get(link.source);
+  const target = nodesByID.get(link.target);
+  if (!source || !target || source.unresolvedProbe || target.unresolvedProbe) {
+    return false;
+  }
+  const unmanagedExternal = (node) =>
+    (node.zone === "external" || node.zone === "mixed") &&
+    !node.companyPublic &&
+    !node.isGateway &&
+    node.role !== "workstation";
+  if (unmanagedExternal(source) || unmanagedExternal(target)) {
+    return false;
+  }
+  if (source.isGateway && target.zone === "external" && !target.companyPublic) {
+    return false;
+  }
+  if (target.isGateway && source.zone === "external" && !source.companyPublic) {
+    return false;
+  }
+  return true;
+});
+
+// One visual line per infrastructure pair. Directions, protocols, ports,
+// rates, probe status, and inference evidence remain in mergedLinks/tooltips.
+const linksByPair = new Map();
+for (const link of infrastructureLinks) {
+  const endpoints = [link.source, link.target].sort();
+  const key = endpoints.join("\u001f");
+  const group = linksByPair.get(key) ?? [];
+  group.push(link);
+  linksByPair.set(key, group);
+}
+const kindPriority = { reachability: 0, direct: 1, inferred: 2, topology: 3 };
+links.length = 0;
+for (const [key, group] of linksByPair) {
+  group.sort((left, right) =>
+    (kindPriority[left.kind] ?? 9) - (kindPriority[right.kind] ?? 9) ||
+    left.id.localeCompare(right.id)
+  );
+  const primary = { ...group[0] };
+  primary.id = `pair:${key}`;
+  primary.mergedLinks = group;
+  primary.mergedKinds = [...new Set(group.map((link) => link.kind))].sort();
+  primary.routeOrigins = [...new Set(group.flatMap((link) => link.routeOrigins ?? []))].sort();
+  primary.active = group.reduce((sum, link) => sum + Math.max(0, number(link.active)), 0);
+  primary.transmitBPS = group.reduce((sum, link) => sum + Math.max(0, number(link.transmitBPS)), 0);
+  primary.directions = [...new Set(group.map((link) => `${link.source}\u2192${link.target}`))].sort();
+  primary.symbol = ["none", "none"];
+  primary.lineStyle = {
+    ...(primary.lineStyle ?? {}),
+    curveness: 0,
+  };
+  links.push(primary);
+}
+
 const directedLinks = new Map();
 for (const link of links) {
   const key = `${link.source}\u001f${link.target}`;
@@ -1811,6 +2014,41 @@ function applyDocumentationLayout() {
     node.tier = "transit";
     node.gatewayTree = index;
   });
+
+  const servers = nodes.filter((node) => node.role === "behind-gateway")
+    .sort((left, right) =>
+      compareSubnetNames(left.subnetGroup || left.subnet, right.subnetGroup || right.subnet) ||
+      left.id.localeCompare(right.id)
+    );
+  const serverGroups = new Map();
+  for (const server of servers) {
+    const subnet = server.subnetGroup || server.subnet || "private";
+    const members = serverGroups.get(subnet) ?? [];
+    members.push(server);
+    serverGroups.set(subnet, members);
+  }
+  const serverColumns = chartWidth >= 1500 ? 3 : chartWidth >= 980 ? 2 : 1;
+  const serverLayouts = [];
+  let serverRow = 0;
+  for (const [subnet, members] of [...serverGroups.entries()]
+    .sort(([left], [right]) => compareSubnetNames(left, right))) {
+    members.forEach((server, index) => {
+      serverLayouts.push({
+        server,
+        subnet,
+        row: serverRow + Math.floor(index / serverColumns),
+        column: index % serverColumns,
+      });
+    });
+    serverRow += Math.max(1, Math.ceil(members.length / serverColumns)) + 1;
+  }
+  const serverRowCount = Math.max(1, serverRow - 1);
+  for (const layout of serverLayouts) {
+    layout.server.x = 160 + layout.column * 210;
+    layout.server.y = (layout.row - (serverRowCount - 1) / 2) * 92;
+    layout.server.tier = "server";
+    layout.server.subnetGroup = layout.subnet;
+  }
 
   const networkSectionWidth = Math.max(220, chartWidth * 0.44 - 40);
   const zoneColumnGap = 52;
@@ -1947,7 +2185,7 @@ function applyDocumentationLayout() {
   }
 
   const positioned = new Set([
-    ...workstations, ...internet, ...edgeNodes, ...gateways, ...zones,
+    ...workstations, ...internet, ...edgeNodes, ...gateways, ...zones, ...servers,
     ...zones.flatMap((zone) => (zone.members ?? []).map((id) => nodesByID.get(id)).filter(Boolean)),
   ].map((node) => node.id));
   const fallback = nodes.filter((node) => !positioned.has(node.id))
@@ -2270,7 +2508,7 @@ function topologyLinkTooltip(item) {
       "<strong>Gateway public egress</strong>",
       `${escapeHtml(source?.displayName ?? item.source)} &rarr; ${escapeHtml(target?.displayName ?? item.target)}`,
       `Public IP: ${escapeHtml(target?.ip ?? item.subnet)}`,
-      "Evidence: the only company external address in the selected data",
+      "Evidence: managed public interface and matching observer default route",
     ].join("<br/>");
   }
   return [
@@ -2279,6 +2517,28 @@ function topologyLinkTooltip(item) {
     `Subnet: ${escapeHtml(item.subnet)}`,
     "Source: route tables reported by Atlas agents",
   ].join("<br/>");
+}
+
+function infrastructurePairTooltip(item) {
+  const parts = [];
+  const seen = new Set();
+  for (const evidence of item.mergedLinks ?? [item]) {
+    const signature = `${evidence.kind}:${evidence.id}`;
+    if (seen.has(signature)) {
+      continue;
+    }
+    seen.add(signature);
+    if (evidence.kind === "reachability") {
+      parts.push(reachabilityLinkTooltip(evidence));
+    } else if (evidence.kind === "direct") {
+      parts.push(directLinkTooltip(evidence));
+    } else if (evidence.kind === "inferred") {
+      parts.push(inferredLinkTooltip(evidence));
+    } else if (evidence.kind === "topology") {
+      parts.push(topologyLinkTooltip(evidence));
+    }
+  }
+  return parts.join("<hr style=\"border:0;border-top:1px solid rgba(148,163,184,.35);margin:8px 0\">");
 }
 
 function installRouteHoverHighlight(chart) {
@@ -2649,7 +2909,6 @@ function installNodeLayering(chart) {
 }
 
 installRouteHoverHighlight(context.panel.chart);
-installNodeLayering(context.panel.chart);
 
 const workstationSubnets = [...new Set(
   nodes.filter((node) => node.role === "workstation")
@@ -2671,7 +2930,7 @@ return {
     itemWidth: 14,
     itemHeight: 9,
     textStyle: { color: mutedColor, fontSize: 10 },
-    data: ["Workstation", "External agent", "Company public", "Gateway", "Network zone", "Server", "Internet endpoint"],
+    data: ["Workstation", "Company public", "Gateway", "Server"],
   },
   graphic: [
     {
@@ -2736,7 +2995,7 @@ return {
       zlevel: 20,
       silent: true,
       style: {
-        text: "{ok|●} reachable   {mixed|●} mixed   {failed|●} probe failed   {stale|···} stale evidence\n{flow|—} observed flow   {path|···} inferred path",
+        text: "{ok|—} reachable   {mixed|—} mixed   {failed|—} probe failed   {stale|···} stale evidence   {flow|—} company activity (details on hover)",
         fill: mutedColor,
         fontSize: 11,
         lineHeight: 16,
@@ -2750,7 +3009,7 @@ return {
         },
       },
     },
-  ],
+  ].filter((item) => item.type === "text" && item.top === 14),
   tooltip: {
     trigger: "item",
     confine: true,
@@ -2783,6 +3042,9 @@ return {
     textStyle: { color: textColor, fontSize: 12 },
     formatter: (params) => {
       if (params.dataType === "edge") {
+        if (params.data.mergedLinks) {
+          return infrastructurePairTooltip(params.data);
+        }
         if (params.data.kind === "reachability") {
           return reachabilityLinkTooltip(params.data);
         }
@@ -2814,16 +3076,13 @@ return {
       data: nodes,
       links,
       categories: [
-        { name: "Internet endpoint", itemStyle: { color: NODE_COLORS.unmanagedExternal } },
-        { name: "External agent", itemStyle: { color: NODE_COLORS.externalAgent } },
+        { name: "Workstation", itemStyle: { color: NODE_COLORS.workstation } },
         { name: "Company public", itemStyle: { color: NODE_COLORS.companyExternal } },
         { name: "Gateway", itemStyle: { color: NODE_COLORS.gateway } },
         { name: "Server", itemStyle: { color: NODE_COLORS.behindGateway } },
-        { name: "Workstation", itemStyle: { color: NODE_COLORS.workstation } },
-        { name: "Network zone", itemStyle: { color: NODE_COLORS.networkZone } },
       ],
-      edgeSymbol: ["none", "arrow"],
-      edgeSymbolSize: [0, 10],
+      edgeSymbol: ["none", "none"],
+      edgeSymbolSize: [0, 0],
       label: {
         show: true,
         position: "inside",
@@ -2838,14 +3097,11 @@ return {
           if (node.role === "unmanaged-external") {
             return node.ip || node.displayName;
           }
-          const token = ["fresh", "aging", "stale"].includes(node.freshnessStatus)
-            ? node.freshnessStatus
-            : "unknown";
           const prefix = node.role === "workstation" ? "МОЙ ПК · " : "";
           const name = String(node.displayName || node.ip || "unknown");
           const clipped = name.length > 24 ? `${name.slice(0, 22)}…` : name;
           const meta = node.ip || node.subnet || node.role;
-          return `{${token}|●} {title|${prefix}${clipped}}\n{meta|${meta}}`;
+          return `{title|${prefix}${clipped}}\n{meta|${meta}}`;
         },
         rich: {
           fresh: { color: STATUS_COLORS.fresh, fontSize: 12 },
@@ -2859,7 +3115,7 @@ return {
         },
       },
       edgeLabel: {
-        show: true,
+        show: false,
         color: mutedColor,
         fontSize: 10,
         backgroundColor: panelColor,

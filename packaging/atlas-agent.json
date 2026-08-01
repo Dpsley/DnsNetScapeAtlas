@@ -7,13 +7,13 @@
   "metrics_url": "",
   "metrics_service": "",
   "metrics_auth_token": "",
-  "metrics_interval_seconds": 3600,
-  "metrics_jitter_minutes": 60,
+  "metrics_interval_seconds": 60,
+  "metrics_jitter_minutes": 1,
   "state_file": "atlas-agent-state.json",
   "interval_seconds": 5,
   "request_timeout_seconds": 5,
   "reverse_dns": {
-    "enabled": true,
+    "enabled": false,
     "timeout_milliseconds": 300,
     "success_ttl_seconds": 86400,
     "failure_ttl_seconds": 300,
@@ -22,6 +22,44 @@
   "path_inference": {
     "enabled": true,
     "max_paths_per_snapshot": 256
+  },
+  "discovery": {
+    "enabled": false,
+    "interval_seconds": 300,
+    "vantage": "local",
+    "dns_resolvers": [],
+    "dns_names": [],
+    "target_catalog": {
+      "enabled": false,
+      "prometheus_url": "",
+      "address": "",
+      "allowed_domains": [],
+      "timeout_milliseconds": 3000,
+      "freshness_seconds": 900,
+      "max_targets": 1024,
+      "bearer_token_environment": "ATLAS_CATALOG_TOKEN"
+    },
+    "site_targets": [],
+    "tcp_targets": [],
+    "auto_vhost_discovery": false,
+    "paths": [
+      "/"
+    ],
+    "vhost_config_globs": [],
+    "proc_root": "/proc",
+    "dns_timeout_milliseconds": 1500,
+    "http_timeout_milliseconds": 5000,
+    "tcp_timeout_milliseconds": 1500,
+    "max_concurrency": 8,
+    "max_body_bytes": 262144,
+    "max_dns_names": 1024,
+    "max_addresses_per_name": 8,
+    "max_dns_jobs": 512,
+    "max_site_probe_jobs": 512,
+    "max_tcp_probe_jobs": 1024,
+    "max_redirects": 3,
+    "max_vhost_files": 128,
+    "max_vhost_config_bytes_per_file": 2097152
   },
   "flow_filter": {
     "mode": "all",

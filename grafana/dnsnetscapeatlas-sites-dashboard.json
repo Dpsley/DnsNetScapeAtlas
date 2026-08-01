@@ -1,0 +1,1363 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "__requires": [
+    {
+      "type": "grafana",
+      "id": "grafana",
+      "name": "Grafana",
+      "version": "11.0.0"
+    },
+    {
+      "type": "panel",
+      "id": "volkovlabs-echarts-panel",
+      "name": "Business Charts",
+      "version": "6.6.0"
+    },
+    {
+      "type": "datasource",
+      "id": "prometheus",
+      "name": "Prometheus",
+      "version": "1.0.0"
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Automated, many-to-many view of sites, DNS answers, vhosts, backends, TCP probes, TLS state, and discovered application services.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [
+    {
+      "asDropdown": false,
+      "icon": "external link",
+      "includeVars": true,
+      "keepTime": true,
+      "tags": [],
+      "targetBlank": false,
+      "title": "Network inventory",
+      "tooltip": "Open the infrastructure and traffic dashboard",
+      "type": "link",
+      "url": "/d/dnsnetscapeatlas-network-map/dnsnetscapeatlas-network-map"
+    }
+  ],
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Distinct configured or discovered site endpoints in the selected scope.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "pluginVersion": "11.0.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "count(count by (site, url) (dnsnetscapeatlas_site_probe_info{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})) or vector(0)",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Sites",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Configured endpoints that returned an HTTP response from the selected vantage, even when a redirect was blocked.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 0
+      },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "pluginVersion": "11.0.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum(dnsnetscapeatlas_site_probe_reachable{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"} == 1) or vector(0)",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Reachable observations",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Probes that did not complete because of a network, body-read, or redirect-policy error.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 0
+      },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "pluginVersion": "11.0.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum(dnsnetscapeatlas_site_probe_success{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"} == 0) or vector(0)",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Probe errors",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Valid certificates whose not-after time is within 30 days.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 0
+      },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "pluginVersion": "11.0.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "count((dnsnetscapeatlas_site_tls_not_after_timestamp_seconds{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"} - time() > 0) and (dnsnetscapeatlas_site_tls_not_after_timestamp_seconds{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"} - time() < 2592000)) or vector(0)",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "TLS expires <30d",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Many-to-many evidence graph: observer → site → domain/CNAME → every DNS answer → every matching vhost record → host/backend. Dashed IP-to-vhost edges are correlations by domain, not ownership claims. Host identity is the stable host label; host_name is display-only.",
+      "gridPos": {
+        "h": 20,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      },
+      "id": 5,
+      "options": {
+        "getOption": "const frames = context.panel.data.series ?? [];\nconst isDark = context.grafana.theme?.isDark ?? true;\nconst textColor = isDark ? \"#D8D9DA\" : \"#24292F\";\nconst mutedColor = isDark ? \"#A6A8AB\" : \"#57606A\";\nconst panelColor = isDark ? \"rgba(24,27,31,.96)\" : \"rgba(255,255,255,.97)\";\n\nconst COLORS = {\n  host: \"#26C6DA\",\n  healthy: \"#3BA272\",\n  degraded: \"#E0A72E\",\n  failed: \"#D95F59\",\n  domain: \"#8E6CEF\",\n  ip: \"#2979FF\",\n  vhost: \"#00A6A6\",\n  backend: \"#7C8A97\",\n  service: \"#B66DFF\",\n};\n\nfunction fieldValue(field, index) {\n  if (!field?.values) {\n    return undefined;\n  }\n  return typeof field.values.get === \"function\"\n    ? field.values.get(index)\n    : field.values[index];\n}\n\nfunction frameLength(frame) {\n  if (Number.isFinite(frame.length)) {\n    return frame.length;\n  }\n  return frame.fields.reduce((length, field) =>\n    Math.max(length, field.values?.length ?? field.values?.buffer?.length ?? 0), 0);\n}\n\nfunction rowsFrom(frame) {\n  const rows = [];\n  for (let index = 0; index < frameLength(frame); index += 1) {\n    const row = {};\n    for (const field of frame.fields) {\n      Object.assign(row, field.labels ?? {});\n      const value = fieldValue(field, index);\n      row[field.name] = value;\n      if (field.type === \"number\" && field.name.toLowerCase() !== \"time\") {\n        row.__value = value;\n      }\n    }\n    rows.push(row);\n  }\n  return rows;\n}\n\nfunction hasField(frame, name) {\n  const wanted = name.toLowerCase();\n  return frame.fields.some((field) => field.name.toLowerCase() === wanted);\n}\n\nfunction rowsFor(refId, identifyingField) {\n  return frames\n    .filter((frame) => frame.refId === refId || (!frame.refId && hasField(frame, identifyingField)))\n    .flatMap(rowsFrom);\n}\n\nfunction cell(row, name) {\n  const wanted = name.toLowerCase();\n  const key = Object.keys(row).find((candidate) => candidate.toLowerCase() === wanted);\n  return key ? row[key] : undefined;\n}\n\nfunction text(value, fallback = \"\") {\n  const normalized = String(value ?? \"\").trim();\n  return normalized || fallback;\n}\n\nfunction number(value) {\n  const parsed = Number(value);\n  return Number.isFinite(parsed) ? parsed : 0;\n}\n\nfunction bool(value) {\n  return [\"1\", \"true\", \"yes\", \"up\", \"ok\"].includes(text(value).toLowerCase());\n}\n\nfunction escapeHtml(value) {\n  return text(value, \"unknown\").replace(/[&<>\"']/g, (character) => ({\n    \"&\": \"&amp;\",\n    \"<\": \"&lt;\",\n    \">\": \"&gt;\",\n    '\"': \"&quot;\",\n    \"'\": \"&#039;\",\n  })[character]);\n}\n\nfunction normalizeDomain(value) {\n  return text(value).toLowerCase().replace(/\\.$/, \"\");\n}\n\nfunction parseSite(row) {\n  const configuredSite = text(cell(row, \"site\"));\n  const rawURL = text(cell(row, \"url\")) || configuredSite;\n  let scheme = text(cell(row, \"scheme\"), \"https\").toLowerCase();\n  let domain = normalizeDomain(cell(row, \"domain\"));\n  let port = text(cell(row, \"port\"));\n  if (rawURL) {\n    try {\n      const parsed = new URL(rawURL.includes(\"://\") ? rawURL : `${scheme}://${rawURL}`);\n      scheme = parsed.protocol.replace(\":\", \"\") || scheme;\n      domain = domain || normalizeDomain(parsed.hostname);\n      port = port || parsed.port;\n    } catch {\n      // The exported labels remain usable even when a configured probe target\n      // is not a strict WHATWG URL.\n    }\n  }\n  port = port || (scheme === \"https\" ? \"443\" : \"80\");\n  const canonicalURL = rawURL || `${scheme}://${domain}:${port}`;\n  return {\n    site: configuredSite || canonicalURL,\n    url: canonicalURL,\n    scheme,\n    domain,\n    port,\n    path: text(cell(row, \"path\")),\n    resolvedIP: text(cell(row, \"resolved_ip\")),\n    resolver: text(cell(row, \"resolver\")),\n    resolverAddress: text(cell(row, \"resolver_address\")),\n  };\n}\n\nfunction hostIdentity(row) {\n  return text(cell(row, \"host_id\")) ||\n    text(cell(row, \"observer\")) ||\n    text(cell(row, \"host\"));\n}\n\nfunction hostDisplay(row, identity) {\n  return text(cell(row, \"host_name\")) || identity;\n}\n\nfunction observationKey(row) {\n  const parsed = parseSite(row);\n  return [\n    hostIdentity(row).toLowerCase(),\n    text(cell(row, \"vantage\")).toLowerCase(),\n    parsed.site.toLowerCase(),\n    parsed.url.toLowerCase(),\n    parsed.domain,\n    parsed.scheme,\n    parsed.port,\n    parsed.path,\n    parsed.resolvedIP,\n    parsed.resolver,\n    parsed.resolverAddress,\n  ].join(\"\\u001f\");\n}\n\nconst observations = new Map();\n\nfunction ensureObservation(row) {\n  const parsed = parseSite(row);\n  if (!parsed.site || !parsed.domain || !parsed.url) {\n    return null;\n  }\n  const key = observationKey(row);\n  let observation = observations.get(key);\n  if (!observation) {\n    const identity = hostIdentity(row);\n    observation = {\n      key,\n      observer: identity,\n      hostName: hostDisplay(row, identity),\n      vantage: text(cell(row, \"vantage\"), \"unknown\"),\n      ...parsed,\n      title: \"\",\n      server: \"\",\n      contentType: \"\",\n      technologies: \"\",\n      targetSource: \"\",\n      tlsSubject: \"\",\n      tlsIssuer: \"\",\n      errorClass: \"\",\n      reachable: null,\n      success: null,\n      statusCode: 0,\n      durationMS: 0,\n      contentChanged: null,\n      contentChanges: 0,\n      contentChangedAt: 0,\n      tlsValid: null,\n      tlsNotAfter: 0,\n    };\n    observations.set(key, observation);\n  }\n  return observation;\n}\n\nfor (const row of rowsFor(\"A\", \"site\")) {\n  const observation = ensureObservation(row);\n  if (!observation) {\n    continue;\n  }\n  observation.title = text(cell(row, \"title\"));\n  observation.server = text(cell(row, \"server\"));\n  observation.contentType = text(cell(row, \"content_type\"));\n  observation.technologies = text(cell(row, \"technologies\"));\n  observation.targetSource = text(cell(row, \"target_source\"));\n  observation.tlsSubject = text(cell(row, \"tls_subject\"));\n  observation.tlsIssuer = text(cell(row, \"tls_issuer\"));\n  observation.errorClass = text(cell(row, \"error_class\"));\n}\n\nfor (const row of rowsFor(\"B\", \"site\")) {\n  const observation = ensureObservation(row);\n  if (observation) {\n    observation.success = bool(row.__value);\n    observation.errorClass = observation.errorClass || text(cell(row, \"error_class\"));\n  }\n}\n\nfor (const row of rowsFor(\"C\", \"site\")) {\n  const observation = ensureObservation(row);\n  if (observation) {\n    observation.statusCode = number(row.__value);\n  }\n}\n\nfor (const row of rowsFor(\"D\", \"site\")) {\n  const observation = ensureObservation(row);\n  if (observation) {\n    observation.durationMS = number(row.__value);\n  }\n}\n\nfor (const row of rowsFor(\"E\", \"site\")) {\n  const observation = ensureObservation(row);\n  if (observation) {\n    observation.tlsValid = bool(row.__value);\n  }\n}\n\nfor (const row of rowsFor(\"F\", \"site\")) {\n  const observation = ensureObservation(row);\n  if (observation) {\n    observation.tlsNotAfter = number(row.__value);\n  }\n}\n\nfor (const row of rowsFor(\"K\", \"site\")) {\n  const observation = ensureObservation(row);\n  if (observation) {\n    observation.contentChanged = bool(row.__value);\n  }\n}\n\nfor (const row of rowsFor(\"L\", \"site\")) {\n  const observation = ensureObservation(row);\n  if (observation) {\n    observation.contentChanges = number(row.__value);\n  }\n}\n\nfor (const row of rowsFor(\"M\", \"site\")) {\n  const observation = ensureObservation(row);\n  if (observation) {\n    observation.contentChangedAt = number(row.__value);\n  }\n}\n\nfor (const row of rowsFor(\"N\", \"site\")) {\n  const observation = ensureObservation(row);\n  if (observation) {\n    observation.reachable = bool(row.__value);\n  }\n}\n\nconst dnsAnswers = rowsFor(\"G\", \"resolved_ip\")\n  .map((row) => ({\n    observer: hostIdentity(row),\n    hostName: hostDisplay(row, hostIdentity(row)),\n    vantage: text(cell(row, \"vantage\"), \"unknown\"),\n    domain: normalizeDomain(cell(row, \"domain\")),\n    resolver: text(cell(row, \"resolver\"), \"system\"),\n    resolverAddress: text(cell(row, \"resolver_address\")),\n    answer: text(cell(row, \"answer\")),\n    recordType: text(cell(row, \"record_type\")),\n    resolvedIP: text(cell(row, \"resolved_ip\")),\n    cname: normalizeDomain(cell(row, \"cname\")),\n    errorClass: text(cell(row, \"error_class\")),\n  }))\n  .filter((answer) =>\n    answer.domain && (answer.resolvedIP || answer.cname || answer.errorClass)\n  );\n\nconst vhosts = rowsFor(\"H\", \"backend\")\n  .map((row) => {\n    const identity = hostIdentity(row);\n    return {\n      host: identity,\n      hostName: hostDisplay(row, identity),\n      domain: normalizeDomain(cell(row, \"domain\")),\n      backend: text(cell(row, \"backend\")),\n      documentRoot: text(cell(row, \"document_root\")),\n      listen: text(cell(row, \"listen\")),\n      server: text(cell(row, \"server\")),\n      tls: text(cell(row, \"tls\")),\n      source: text(cell(row, \"source\"), \"local configuration\"),\n    };\n  })\n  .filter((vhost) => vhost.host && vhost.domain);\n\nconst tcpProbes = rowsFor(\"I\", \"target_address\")\n  .map((row) => {\n    const identity = hostIdentity(row);\n    return {\n      observer: identity,\n      hostName: hostDisplay(row, identity),\n      vantage: text(cell(row, \"vantage\"), \"unknown\"),\n      targetName: text(cell(row, \"target_name\")),\n      targetAddress: text(cell(row, \"target_address\")),\n      targetPort: text(cell(row, \"target_port\")),\n      errorClass: text(cell(row, \"error_class\")),\n      success: bool(row.__value),\n    };\n  })\n  .filter((probe) => probe.targetAddress && probe.targetPort);\n\nconst applicationServices = rowsFor(\"J\", \"service\")\n  .map((row) => {\n    const identity = hostIdentity(row);\n    return {\n      host: identity,\n      hostName: hostDisplay(row, identity),\n      service: text(cell(row, \"service\")) ||\n        text(cell(row, \"service_name\")) ||\n        text(cell(row, \"name\"), \"application\"),\n      technology: text(cell(row, \"technology\")) ||\n        text(cell(row, \"technologies\")),\n      address: text(cell(row, \"address\")) ||\n        text(cell(row, \"bind_ip\")),\n      port: text(cell(row, \"port\")),\n      protocol: text(cell(row, \"protocol\"), \"tcp\"),\n      source: text(cell(row, \"source\")),\n      process: text(cell(row, \"process\")),\n      unit: text(cell(row, \"unit\")),\n      vhost: normalizeDomain(cell(row, \"vhost\")),\n    };\n  })\n  .filter((service) => service.host);\n\nconst nodesByID = new Map();\nconst edgesByID = new Map();\n\nfunction ensureNode(id, fields) {\n  let node = nodesByID.get(id);\n  if (!node) {\n    node = {\n      id,\n      name: fields.displayName,\n      symbolSize: fields.symbolSize ?? 34,\n      ...fields,\n      itemStyle: {\n        color: fields.color,\n        borderColor: isDark ? \"#11161C\" : \"#FFFFFF\",\n        borderWidth: 2,\n      },\n    };\n    nodesByID.set(id, node);\n  }\n  return node;\n}\n\nfunction ensureHostNode(identity, displayName) {\n  const stableIdentity = text(identity);\n  if (!stableIdentity) {\n    return null;\n  }\n  return ensureNode(`host:${stableIdentity.toLowerCase()}`, {\n    displayName: text(displayName, stableIdentity),\n    stableIdentity,\n    nodeType: \"host\",\n    tier: 0,\n    category: 0,\n    color: COLORS.host,\n    symbol: \"roundRect\",\n    symbolSize: 42,\n  });\n}\n\nfunction ensureDomainNode(domain, cname = false) {\n  const normalized = normalizeDomain(domain);\n  if (!normalized) {\n    return null;\n  }\n  return ensureNode(`domain:${normalized}`, {\n    displayName: normalized,\n    domain: normalized,\n    cname,\n    nodeType: cname ? \"cname\" : \"domain\",\n    tier: 2,\n    category: 4,\n    color: COLORS.domain,\n    symbol: \"diamond\",\n    symbolSize: 38,\n  });\n}\n\nfunction ensureIPNode(ip) {\n  if (!ip) {\n    return null;\n  }\n  return ensureNode(`ip:${ip.toLowerCase()}`, {\n    displayName: ip,\n    ip,\n    nodeType: \"ip\",\n    tier: 3,\n    category: 5,\n    color: COLORS.ip,\n    symbol: \"circle\",\n    symbolSize: 32,\n  });\n}\n\nfunction addEdge(source, target, kind, detail, style = {}) {\n  if (!source || !target || source.id === target.id) {\n    return;\n  }\n  const id = `${kind}:${source.id}:${target.id}`;\n  let edge = edgesByID.get(id);\n  if (!edge) {\n    edge = {\n      id,\n      source: source.id,\n      target: target.id,\n      kind,\n      details: [],\n      lineStyle: {\n        color: style.color ?? mutedColor,\n        width: style.width ?? 1.4,\n        opacity: style.opacity ?? 0.72,\n        type: style.type ?? \"solid\",\n        curveness: style.curveness ?? 0.04,\n      },\n    };\n    edgesByID.set(id, edge);\n  }\n  const serialized = JSON.stringify(detail);\n  if (!edge.details.some((candidate) => JSON.stringify(candidate) === serialized)) {\n    edge.details.push(detail);\n  }\n}\n\nconst observationsBySite = new Map();\nfor (const observation of [...observations.values()].sort((left, right) =>\n  left.site.localeCompare(right.site) ||\n  left.url.localeCompare(right.url) ||\n  left.vantage.localeCompare(right.vantage) ||\n  left.observer.localeCompare(right.observer) ||\n  left.resolver.localeCompare(right.resolver) ||\n  left.resolverAddress.localeCompare(right.resolverAddress) ||\n  left.resolvedIP.localeCompare(right.resolvedIP)\n)) {\n  const key = `${observation.site}\\u001f${observation.url}`.toLowerCase();\n  const list = observationsBySite.get(key) ?? [];\n  list.push(observation);\n  observationsBySite.set(key, list);\n}\n\nfor (const [siteKey, siteObservations] of observationsBySite) {\n  const first = siteObservations[0];\n  const hasFailure = siteObservations.some((item) =>\n    item.success === false || item.statusCode >= 500 || item.tlsValid === false\n  );\n  const hasDegraded = siteObservations.some((item) =>\n    item.success === null || (item.statusCode >= 400 && item.statusCode < 500)\n  );\n  const allHealthy = siteObservations.every((item) =>\n    item.success === true &&\n    (!item.statusCode || item.statusCode < 500) &&\n    (item.scheme !== \"https\" || item.tlsValid !== false)\n  );\n  const health = hasFailure ? \"failed\" : hasDegraded ? \"degraded\" : allHealthy ? \"healthy\" : \"degraded\";\n  const category = health === \"healthy\" ? 1 : health === \"failed\" ? 3 : 2;\n  const siteNode = ensureNode(`site:${siteKey}`, {\n    displayName: first.site === first.url ? first.site : `${first.site} - ${first.url}`,\n    site: first.site,\n    url: first.url,\n    domain: first.domain,\n    scheme: first.scheme,\n    port: first.port,\n    observations: siteObservations,\n    health,\n    nodeType: \"site\",\n    tier: 1,\n    category,\n    color: COLORS[health],\n    symbol: \"roundRect\",\n    symbolSize: 46,\n  });\n  const domainNode = ensureDomainNode(first.domain);\n  addEdge(siteNode, domainNode, \"site-domain\", {\n    domain: first.domain,\n    scheme: first.scheme,\n    port: first.port,\n  }, { color: COLORS.domain });\n  for (const resolvedIP of [...new Set(\n    siteObservations.map((item) => item.resolvedIP).filter(Boolean)\n  )]) {\n    addEdge(siteNode, ensureIPNode(resolvedIP), \"site-address\", {\n      domain: first.domain,\n      resolvedIP,\n      resolvers: [...new Set(siteObservations\n        .filter((item) => item.resolvedIP === resolvedIP)\n        .map((item) => item.resolver)\n        .filter(Boolean))].sort().join(\", \"),\n      note: \"Exact address used for a site probe\",\n    }, { color: COLORS.ip, type: \"dashed\" });\n  }\n  for (const observation of siteObservations) {\n    const hostNode = ensureHostNode(observation.observer, observation.hostName);\n    addEdge(hostNode, siteNode, \"site-probe\", {\n      vantage: observation.vantage,\n      success: observation.success,\n      statusCode: observation.statusCode,\n      durationMS: observation.durationMS,\n      errorClass: observation.errorClass,\n    }, {\n      color: observation.success === false ? COLORS.failed : COLORS.healthy,\n      type: observation.success === false ? \"dashed\" : \"solid\",\n    });\n  }\n}\n\nconst dnsAnswersByDomain = new Map();\nfor (const answer of [...dnsAnswers].sort((left, right) =>\n  left.domain.localeCompare(right.domain) ||\n  left.resolver.localeCompare(right.resolver) ||\n  left.vantage.localeCompare(right.vantage) ||\n  left.resolvedIP.localeCompare(right.resolvedIP)\n)) {\n  const originalDomainNode = ensureDomainNode(answer.domain);\n  let answerParent = originalDomainNode;\n  if (answer.cname && answer.cname !== answer.domain) {\n    const cnameNode = ensureDomainNode(answer.cname, true);\n    addEdge(originalDomainNode, cnameNode, \"dns-cname\", {\n      resolver: answer.resolver,\n      vantage: answer.vantage,\n      observer: answer.observer,\n    }, { color: COLORS.domain, type: \"dashed\" });\n    answerParent = cnameNode;\n  }\n  if (answer.resolvedIP) {\n    const ipNode = ensureIPNode(answer.resolvedIP);\n    addEdge(answerParent, ipNode, \"dns-answer\", {\n      domain: answer.domain,\n      resolver: answer.resolver,\n      resolverAddress: answer.resolverAddress,\n      vantage: answer.vantage,\n      observer: answer.observer,\n      recordType: answer.recordType,\n      cname: answer.cname,\n    }, { color: COLORS.ip });\n  } else if (answer.errorClass) {\n    const errorID = [\n      answer.domain,\n      answer.resolver,\n      answer.vantage,\n      answer.observer,\n      answer.errorClass,\n    ].join(\"\\u001f\").toLowerCase();\n    const errorNode = ensureNode(`dns-error:${errorID}`, {\n      displayName: `${answer.resolver}: ${answer.errorClass}`,\n      nodeType: \"dns-error\",\n      tier: 3,\n      category: 3,\n      color: COLORS.failed,\n      symbol: \"roundRect\",\n      symbolSize: 32,\n      ...answer,\n    });\n    addEdge(originalDomainNode, errorNode, \"dns-error\", answer, {\n      color: COLORS.failed,\n      type: \"dashed\",\n    });\n  }\n  const list = dnsAnswersByDomain.get(answer.domain) ?? [];\n  list.push(answer);\n  dnsAnswersByDomain.set(answer.domain, list);\n}\n\nfor (const vhost of [...vhosts].sort((left, right) =>\n  left.domain.localeCompare(right.domain) ||\n  left.host.localeCompare(right.host) ||\n  left.backend.localeCompare(right.backend)\n)) {\n  const hostNode = ensureHostNode(vhost.host, vhost.hostName);\n  const vhostID = [\n    vhost.host,\n    vhost.domain,\n    vhost.backend,\n    vhost.documentRoot,\n    vhost.listen,\n    vhost.server,\n    vhost.tls,\n    vhost.source,\n  ].join(\"\\u001f\").toLowerCase();\n  const vhostNode = ensureNode(`vhost:${vhostID}`, {\n    displayName: `${vhost.domain} @ ${vhost.hostName || vhost.host}`,\n    nodeType: \"vhost\",\n    tier: 4,\n    category: 6,\n    color: COLORS.vhost,\n    symbol: \"rect\",\n    symbolSize: 38,\n    ...vhost,\n  });\n  const domainNode = ensureDomainNode(vhost.domain);\n  const answers = dnsAnswersByDomain.get(vhost.domain) ?? [];\n  if (answers.length) {\n    for (const answer of answers) {\n      if (!answer.resolvedIP) {\n        continue;\n      }\n      addEdge(ensureIPNode(answer.resolvedIP), vhostNode, \"dns-vhost-correlation\", {\n        domain: vhost.domain,\n        resolver: answer.resolver,\n        vantage: answer.vantage,\n        note: \"Correlation by domain; not an ownership assertion\",\n      }, { color: COLORS.vhost, type: \"dashed\", opacity: 0.55 });\n    }\n  } else {\n    addEdge(domainNode, vhostNode, \"domain-vhost\", {\n      domain: vhost.domain,\n      note: \"Vhost discovered without a DNS answer in the selected data\",\n    }, { color: COLORS.vhost, type: \"dashed\" });\n  }\n  addEdge(vhostNode, hostNode, \"vhost-host\", {\n    source: vhost.source,\n    documentRoot: vhost.documentRoot,\n  }, { color: COLORS.host });\n  if (vhost.backend) {\n    const backendNode = ensureNode(`backend:${vhost.backend.toLowerCase()}`, {\n      displayName: vhost.backend,\n      backend: vhost.backend,\n      nodeType: \"backend\",\n      tier: 5,\n      category: 7,\n      color: COLORS.backend,\n      symbol: \"roundRect\",\n      symbolSize: 34,\n    });\n    addEdge(vhostNode, backendNode, \"vhost-backend\", {\n      domain: vhost.domain,\n      host: vhost.host,\n      source: vhost.source,\n    }, { color: COLORS.backend });\n  }\n}\n\nfor (const probe of [...tcpProbes].sort((left, right) =>\n  left.observer.localeCompare(right.observer) ||\n  left.targetAddress.localeCompare(right.targetAddress) ||\n  Number(left.targetPort) - Number(right.targetPort)\n)) {\n  const hostNode = ensureHostNode(probe.observer, probe.hostName);\n  const endpointID = `tcp:${probe.targetAddress.toLowerCase()}:${probe.targetPort}`;\n  const endpointNode = ensureNode(endpointID, {\n    displayName: `${probe.targetName || probe.targetAddress}:${probe.targetPort}`,\n    nodeType: \"tcp\",\n    tier: 5,\n    category: probe.success ? 1 : 3,\n    color: probe.success ? COLORS.healthy : COLORS.failed,\n    symbol: \"pin\",\n    symbolSize: 38,\n    ...probe,\n  });\n  addEdge(hostNode, endpointNode, \"tcp-probe\", probe, {\n    color: probe.success ? COLORS.healthy : COLORS.failed,\n    type: probe.success ? \"solid\" : \"dashed\",\n  });\n}\n\nfor (const service of [...applicationServices].sort((left, right) =>\n  left.host.localeCompare(right.host) ||\n  left.service.localeCompare(right.service) ||\n  Number(left.port) - Number(right.port)\n)) {\n  const hostNode = ensureHostNode(service.host, service.hostName);\n  const serviceKey = [\n    service.host,\n    service.service,\n    service.address,\n    service.port,\n    service.protocol,\n    service.vhost,\n  ].join(\"\\u001f\").toLowerCase();\n  const serviceNode = ensureNode(`service:${serviceKey}`, {\n    displayName: `${service.service}${service.port ? ` :${service.port}` : \"\"}`,\n    nodeType: \"service\",\n    tier: 5,\n    category: 8,\n    color: COLORS.service,\n    symbol: \"roundRect\",\n    symbolSize: 34,\n    ...service,\n  });\n  addEdge(hostNode, serviceNode, \"application-service\", service, {\n    color: COLORS.service,\n  });\n}\n\nconst nodes = [...nodesByID.values()].sort((left, right) =>\n  left.tier - right.tier ||\n  left.id.localeCompare(right.id)\n);\nconst nodesByTier = new Map();\nfor (const node of nodes) {\n  const tierNodes = nodesByTier.get(node.tier) ?? [];\n  tierNodes.push(node);\n  nodesByTier.set(node.tier, tierNodes);\n}\nfor (const [tier, tierNodes] of nodesByTier) {\n  const columns = Math.max(1, Math.ceil(tierNodes.length / 12));\n  const rows = Math.ceil(tierNodes.length / columns);\n  tierNodes.forEach((node, index) => {\n    const column = Math.floor(index / rows);\n    const row = index % rows;\n    node.x = 100 + tier * 235 + column * 105;\n    node.y = 70 + row * 74 + column * 24;\n  });\n}\n\nconst links = [...edgesByID.values()].sort((left, right) =>\n  left.source.localeCompare(right.source) ||\n  left.target.localeCompare(right.target) ||\n  left.kind.localeCompare(right.kind)\n);\n\nfunction formatTimestamp(value) {\n  if (!value) {\n    return \"\";\n  }\n  const date = new Date(value * 1000);\n  return Number.isNaN(date.getTime()) ? \"\" : date.toISOString().replace(\"T\", \" \").replace(\".000Z\", \" UTC\");\n}\n\nfunction nodeTooltip(node) {\n  if (node.nodeType === \"host\") {\n    return [\n      `<strong>${escapeHtml(node.displayName)}</strong>`,\n      `Stable host: ${escapeHtml(node.stableIdentity)}`,\n      \"Hostnames are display labels and may repeat.\",\n    ].join(\"<br/>\");\n  }\n  if (node.nodeType === \"site\") {\n    const rows = node.observations.slice(0, 20).map((item) => [\n      `${escapeHtml(item.vantage)} @ ${escapeHtml(item.observer)}`,\n      item.resolver ? `resolver ${escapeHtml(item.resolver)}${item.resolverAddress ? ` (${escapeHtml(item.resolverAddress)})` : \"\"}` : \"\",\n      item.resolvedIP ? `address ${escapeHtml(item.resolvedIP)}` : \"\",\n      item.reachable === null ? \"\" : item.reachable ? \"HTTP response received\" : \"no HTTP response\",\n      item.success === null ? \"no result\" : item.success ? \"success\" : \"failed\",\n      item.statusCode ? `HTTP ${escapeHtml(item.statusCode)}` : \"\",\n      item.durationMS ? `${escapeHtml(Math.round(item.durationMS))} ms` : \"\",\n      item.errorClass ? escapeHtml(item.errorClass) : \"\",\n    ].filter(Boolean).join(\" | \"));\n    const representative = node.observations.find((item) =>\n      item.title || item.server || item.technologies || item.tlsSubject\n    ) ?? node.observations[0];\n    return [\n      `<strong>${escapeHtml(node.site)}</strong>`,\n      `URL: ${escapeHtml(node.url)}`,\n      `Health: ${escapeHtml(node.health)}`,\n      representative.title ? `Title: ${escapeHtml(representative.title)}` : \"\",\n      representative.server ? `Server: ${escapeHtml(representative.server)}` : \"\",\n      representative.contentType ? `Content-Type: ${escapeHtml(representative.contentType)}` : \"\",\n      representative.technologies ? `Technologies: ${escapeHtml(representative.technologies)}` : \"\",\n      representative.targetSource ? `Target source: ${escapeHtml(representative.targetSource)}` : \"\",\n      representative.contentChanges ? `Observed content changes: ${escapeHtml(representative.contentChanges)}` : \"\",\n      representative.contentChangedAt ? `Last content change: ${escapeHtml(formatTimestamp(representative.contentChangedAt))}` : \"\",\n      representative.tlsSubject ? `TLS subject: ${escapeHtml(representative.tlsSubject)}` : \"\",\n      representative.tlsIssuer ? `TLS issuer: ${escapeHtml(representative.tlsIssuer)}` : \"\",\n      representative.tlsNotAfter ? `TLS expires: ${escapeHtml(formatTimestamp(representative.tlsNotAfter))}` : \"\",\n      \"<br/><strong>Probe observations</strong>\",\n      ...rows,\n      node.observations.length > rows.length ? `+${node.observations.length - rows.length} more` : \"\",\n    ].filter(Boolean).join(\"<br/>\");\n  }\n  if (node.nodeType === \"domain\" || node.nodeType === \"cname\") {\n    return `<strong>${node.cname ? \"CNAME\" : \"Domain\"}</strong><br/>${escapeHtml(node.domain)}`;\n  }\n  if (node.nodeType === \"ip\") {\n    return `<strong>DNS answer</strong><br/>${escapeHtml(node.ip)}`;\n  }\n  if (node.nodeType === \"dns-error\") {\n    return [\n      `<strong>DNS failure: ${escapeHtml(node.domain)}</strong>`,\n      `Resolver: ${escapeHtml(node.resolver)}${node.resolverAddress ? ` (${escapeHtml(node.resolverAddress)})` : \"\"}`,\n      `Vantage: ${escapeHtml(node.vantage)}`,\n      `Error: ${escapeHtml(node.errorClass)}`,\n    ].join(\"<br/>\");\n  }\n  if (node.nodeType === \"vhost\") {\n    return [\n      `<strong>Vhost: ${escapeHtml(node.domain)}</strong>`,\n      `Stable host: ${escapeHtml(node.host)}`,\n      node.hostName ? `Host name: ${escapeHtml(node.hostName)}` : \"\",\n      node.backend ? `Backend: ${escapeHtml(node.backend)}` : \"\",\n      node.documentRoot ? `Document root: ${escapeHtml(node.documentRoot)}` : \"\",\n      node.listen ? `Listen: ${escapeHtml(node.listen)}` : \"\",\n      node.server ? `Server: ${escapeHtml(node.server)}` : \"\",\n      node.tls ? `TLS: ${escapeHtml(node.tls)}` : \"\",\n      `Source: ${escapeHtml(node.source)}`,\n    ].filter(Boolean).join(\"<br/>\");\n  }\n  if (node.nodeType === \"tcp\") {\n    return [\n      `<strong>TCP ${escapeHtml(node.targetAddress)}:${escapeHtml(node.targetPort)}</strong>`,\n      `From: ${escapeHtml(node.observer)} / ${escapeHtml(node.vantage)}`,\n      `Result: ${node.success ? \"reachable\" : \"failed\"}`,\n      node.errorClass ? `Error: ${escapeHtml(node.errorClass)}` : \"\",\n    ].filter(Boolean).join(\"<br/>\");\n  }\n  if (node.nodeType === \"service\") {\n    return [\n      `<strong>${escapeHtml(node.service)}</strong>`,\n      `Stable host: ${escapeHtml(node.host)}`,\n      node.technology ? `Technology: ${escapeHtml(node.technology)}` : \"\",\n      node.address || node.port\n        ? `Listener: ${escapeHtml(node.protocol)} ${escapeHtml(node.address || \"*\")}:${escapeHtml(node.port || \"?\")}`\n        : \"\",\n      node.source ? `Source: ${escapeHtml(node.source)}` : \"\",\n      node.process ? `Process: ${escapeHtml(node.process)}` : \"\",\n      node.unit ? `Unit: ${escapeHtml(node.unit)}` : \"\",\n      node.vhost ? `Vhost: ${escapeHtml(node.vhost)}` : \"\",\n    ].filter(Boolean).join(\"<br/>\");\n  }\n  return `<strong>${escapeHtml(node.displayName)}</strong>`;\n}\n\nfunction edgeTooltip(edge) {\n  const source = nodesByID.get(edge.source);\n  const target = nodesByID.get(edge.target);\n  const details = edge.details.slice(0, 20).map((detail) =>\n    Object.entries(detail)\n      .filter(([, value]) => value !== \"\" && value !== null && value !== undefined)\n      .map(([key, value]) => `${escapeHtml(key)}=${escapeHtml(value)}`)\n      .join(\" | \")\n  );\n  return [\n    `<strong>${escapeHtml(source?.displayName || edge.source)} &rarr; ${escapeHtml(target?.displayName || edge.target)}</strong>`,\n    `Relation: ${escapeHtml(edge.kind)}`,\n    ...details,\n    edge.details.length > details.length ? `+${edge.details.length - details.length} more` : \"\",\n  ].filter(Boolean).join(\"<br/>\");\n}\n\nreturn {\n  animation: false,\n  legend: {\n    top: 4,\n    left: 8,\n    textStyle: { color: textColor },\n    data: [\n      \"Host / observer\",\n      \"Healthy / reachable\",\n      \"Degraded / unknown\",\n      \"Failed\",\n      \"Domain / CNAME\",\n      \"DNS answer\",\n      \"Vhost\",\n      \"Backend\",\n      \"Application service\",\n    ],\n  },\n  graphic: [{\n    type: \"text\",\n    right: 16,\n    top: 8,\n    silent: true,\n    style: {\n      text: `${observationsBySite.size} sites  |  ${dnsAnswers.length} DNS answers  |  ${vhosts.length} vhosts`,\n      fill: mutedColor,\n      fontSize: 11,\n    },\n  }],\n  tooltip: {\n    trigger: \"item\",\n    confine: true,\n    renderMode: \"html\",\n    enterable: true,\n    extraCssText: \"max-width:min(620px,48vw);max-height:52vh;overflow:hidden auto;white-space:normal;line-height:1.4;\",\n    backgroundColor: panelColor,\n    borderColor: isDark ? \"#48515B\" : \"#D0D7DE\",\n    textStyle: { color: textColor, fontSize: 12 },\n    formatter: (params) =>\n      params.dataType === \"edge\"\n        ? edgeTooltip(params.data)\n        : nodeTooltip(params.data),\n  },\n  series: [{\n    id: \"dnsnetscapeatlas-site-map\",\n    type: \"graph\",\n    layout: \"none\",\n    left: 50,\n    right: 50,\n    top: 86,\n    bottom: 40,\n    roam: true,\n    draggable: false,\n    scaleLimit: { min: 0.4, max: 8 },\n    data: nodes,\n    links,\n    categories: [\n      { name: \"Host / observer\", itemStyle: { color: COLORS.host } },\n      { name: \"Healthy / reachable\", itemStyle: { color: COLORS.healthy } },\n      { name: \"Degraded / unknown\", itemStyle: { color: COLORS.degraded } },\n      { name: \"Failed\", itemStyle: { color: COLORS.failed } },\n      { name: \"Domain / CNAME\", itemStyle: { color: COLORS.domain } },\n      { name: \"DNS answer\", itemStyle: { color: COLORS.ip } },\n      { name: \"Vhost\", itemStyle: { color: COLORS.vhost } },\n      { name: \"Backend\", itemStyle: { color: COLORS.backend } },\n      { name: \"Application service\", itemStyle: { color: COLORS.service } },\n    ],\n    edgeSymbol: [\"none\", \"arrow\"],\n    edgeSymbolSize: [0, 8],\n    lineStyle: { opacity: 0.72, width: 1.4 },\n    label: {\n      show: true,\n      position: \"bottom\",\n      distance: 6,\n      color: textColor,\n      fontSize: 10,\n      formatter: (params) => params.data.displayName,\n    },\n    emphasis: {\n      focus: \"adjacency\",\n      lineStyle: { opacity: 1, width: 2.4 },\n      label: { show: true },\n    },\n    blur: {\n      itemStyle: { opacity: 0.14 },\n      lineStyle: { opacity: 0.04 },\n      label: { opacity: 0.14 },\n    },\n  }],\n};"
+      },
+      "pluginVersion": "6.6.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address, host_name, target_source, server, content_type, technologies, tls_subject, tls_issuer, tls_version, error_class) (dnsnetscapeatlas_site_probe_info{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_probe_success{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_http_status_code{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_duration_milliseconds{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_tls_valid{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_tls_not_after_timestamp_seconds{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "F"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_content_changed{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "K"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_content_changes_total{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "L"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_content_changed_timestamp_seconds{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "M"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_probe_reachable{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "N"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, host_name, vantage, domain, resolver, resolver_address, error_class, answer, cname, record_type, resolved_ip) (dnsnetscapeatlas_dns_answer_info{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",domain=~\"${domain:regex}\",resolver=~\"${resolver:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "G"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, host_name, vantage, domain, backend, document_root, listen, server, source, tls) (dnsnetscapeatlas_vhost_info{host=~\"${host:pipe}\",domain=~\"${domain:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "H"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, host_name, vantage, domain, resolver, resolver_address, target_name, target_address, target_port, error_class) (dnsnetscapeatlas_tcp_probe_success{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "I"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, host_name, vantage, service, service_name, name, technology, address, bind_ip, port, process, protocol, source, unit, vhost) (dnsnetscapeatlas_application_service_info{host=~\"${host:pipe}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "J"
+        }
+      ],
+      "title": "Sites, DNS, vhosts, and application topology",
+      "type": "volkovlabs-echarts-panel"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "HTTP, TLS, content fingerprint, and technology observations. Each vantage stays a separate row.",
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 24
+      },
+      "id": 6,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "enablePagination": true,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "pluginVersion": "11.0.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address, host_name, target_source, server, content_type, technologies, tls_subject, tls_issuer, tls_version, error_class) (dnsnetscapeatlas_site_probe_info{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_probe_success{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_http_status_code{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_duration_milliseconds{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_tls_valid{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_tls_not_after_timestamp_seconds{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "F"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_content_changed{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "K"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_content_changes_total{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "L"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_content_changed_timestamp_seconds{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "M"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, site, url, domain, scheme, port, path, resolved_ip, resolver, resolver_address) (dnsnetscapeatlas_site_probe_reachable{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "N"
+        }
+      ],
+      "title": "Site observations by vantage",
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        }
+      ],
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "All observed resolver answers are retained. Different answers for one domain reveal split DNS or changing pools.",
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 0,
+        "y": 34
+      },
+      "id": 7,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "enablePagination": true,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "pluginVersion": "11.0.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (observer, host, host_name, vantage, domain, resolver, resolver_address, error_class, answer, cname, record_type, resolved_ip) (dnsnetscapeatlas_dns_answer_info{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",domain=~\"${domain:regex}\",resolver=~\"${resolver:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "DNS answers (resolver × vantage)",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "A domain can have multiple vhosts, hosts, document roots, and reverse-proxy backends.",
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 12,
+        "y": 34
+      },
+      "id": 8,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "enablePagination": true,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "pluginVersion": "11.0.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (observer, host, host_name, vantage, domain, backend, document_root, listen, server, source, tls) (dnsnetscapeatlas_vhost_info{host=~\"${host:pipe}\",domain=~\"${domain:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Vhosts and backends",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Reachability is preserved per observer and vantage; a closed port from one vantage does not override another vantage.",
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 0,
+        "y": 44
+      },
+      "id": 9,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "enablePagination": true,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "pluginVersion": "11.0.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (observer, host, host_name, vantage, domain, resolver, resolver_address, target_name, target_address, target_port, error_class) (dnsnetscapeatlas_tcp_probe_success{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "TCP reachability by vantage",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Non-system application services correlated with their stable host identity.",
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 12,
+        "y": 44
+      },
+      "id": 10,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "enablePagination": true,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "pluginVersion": "11.0.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (observer, host, host_name, vantage, service, service_name, name, technology, address, bind_ip, port, process, protocol, source, unit, vhost) (dnsnetscapeatlas_application_service_info{host=~\"${host:pipe}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Application services",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Probe latency over time, split by site and vantage.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 3,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 54
+      },
+      "id": 11,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.0.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "dnsnetscapeatlas_site_duration_milliseconds{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\",site=~\"${site:regex}\"}",
+          "instant": false,
+          "legendFormat": "{{site}} · {{vantage}} · {{host_name}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Site probe latency",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Per-agent health of the read-only Prometheus vhost catalog plus actually scheduled DNS/site/TCP jobs. Compare accepted catalog targets with site jobs; limit flags expose deterministic safety truncation.",
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 62
+      },
+      "id": 12,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "enablePagination": true,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "pluginVersion": "11.0.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, host_name, vantage, error_class) (dnsnetscapeatlas_target_catalog_info{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage) (dnsnetscapeatlas_target_catalog_enabled{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage) (dnsnetscapeatlas_target_catalog_up{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage) (dnsnetscapeatlas_target_catalog_targets{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage) (dnsnetscapeatlas_target_catalog_limit_reached{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage) (dnsnetscapeatlas_target_catalog_timestamp_seconds{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "F"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, kind) (dnsnetscapeatlas_discovery_jobs_scheduled{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "G"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, kind) (dnsnetscapeatlas_discovery_job_limit{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "H"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "exemplar": false,
+          "expr": "max by (observer, host, vantage, kind) (dnsnetscapeatlas_discovery_job_limit_reached{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "range": false,
+          "refId": "I"
+        }
+      ],
+      "title": "Automatic catalog and discovery workload status",
+      "type": "table"
+    }
+  ],
+  "refresh": "5m",
+  "schemaVersion": 41,
+  "tags": [
+    "dnsnetscapeatlas",
+    "sites",
+    "dns",
+    "tls",
+    "inventory"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "includeAll": false,
+        "label": "Prometheus",
+        "multi": false,
+        "name": "datasource",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "regex": "",
+        "skipUrlSync": false,
+        "type": "datasource"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values({__name__=~\"dnsnetscapeatlas_(site_probe_info|vhost_info|tcp_probe_success|application_service_info)\"}, host)",
+        "includeAll": true,
+        "label": "Stable host",
+        "multi": true,
+        "name": "host",
+        "options": [],
+        "query": {
+          "query": "label_values({__name__=~\"dnsnetscapeatlas_(site_probe_info|vhost_info|tcp_probe_success|application_service_info)\"}, host)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 1,
+        "regex": "",
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(dnsnetscapeatlas_site_probe_info{host=~\"${host:pipe}\"}, vantage)",
+        "includeAll": true,
+        "label": "Vantage",
+        "multi": true,
+        "name": "vantage",
+        "options": [],
+        "query": {
+          "query": "label_values(dnsnetscapeatlas_site_probe_info{host=~\"${host:pipe}\"}, vantage)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 1,
+        "regex": "",
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(dnsnetscapeatlas_site_probe_info{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\"}, site)",
+        "includeAll": true,
+        "label": "Site",
+        "multi": true,
+        "name": "site",
+        "options": [],
+        "query": {
+          "query": "label_values(dnsnetscapeatlas_site_probe_info{host=~\"${host:pipe}\",vantage=~\"${vantage:regex}\"}, site)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 1,
+        "regex": "",
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values({__name__=~\"dnsnetscapeatlas_(site_probe_info|dns_answer_info|vhost_info)\"}, domain)",
+        "includeAll": true,
+        "label": "Domain",
+        "multi": true,
+        "name": "domain",
+        "options": [],
+        "query": {
+          "query": "label_values({__name__=~\"dnsnetscapeatlas_(site_probe_info|dns_answer_info|vhost_info)\"}, domain)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 1,
+        "regex": "",
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(dnsnetscapeatlas_dns_answer_info, resolver)",
+        "includeAll": true,
+        "label": "DNS resolver",
+        "multi": true,
+        "name": "resolver",
+        "options": [],
+        "query": {
+          "query": "label_values(dnsnetscapeatlas_dns_answer_info, resolver)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 1,
+        "regex": "",
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "DnsNetScapeAtlas — Sites & DNS",
+  "uid": "dnsnetscapeatlas-sites",
+  "version": 3,
+  "weekStart": ""
+}

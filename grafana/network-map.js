@@ -154,6 +154,20 @@ function formatBitRate(value) {
   return `${amount.toFixed(digits)} ${units[unit]}`;
 }
 
+function formatDuration(value) {
+  let seconds = Math.max(0, number(value));
+  const days = Math.floor(seconds / 86400);
+  seconds -= days * 86400;
+  const hours = Math.floor(seconds / 3600);
+  seconds -= hours * 3600;
+  const minutes = Math.floor(seconds / 60);
+  return [
+    days ? `${days}d` : "",
+    hours ? `${hours}h` : "",
+    minutes ? `${minutes}m` : "",
+  ].filter(Boolean).join(" ") || "<1m";
+}
+
 function hashIndex(value, length) {
   let hash = 0;
   for (let index = 0; index < value.length; index += 1) {
@@ -257,49 +271,121 @@ function isAnonymousEndpoint(hostname, ip) {
   return !normalized || normalized === ip.toLowerCase() || normalized === `ip:${ip}` || normalized === "unknown";
 }
 
-const hostsByName = new Map();
+// A hostname is presentation data, not an identity. New agents expose a stable
+// `host` label and a separate `host_name`; older agents used the reverse-DNS
+// name in `host` and supplied the stable value as `host_id`.
+const hostsByIdentity = new Map();
 const hostsByIP = new Map();
-const hostIdentityByName = new Map();
+const identityKeysByAlias = new Map();
+const hostMetadataByIdentity = new Map();
 
-for (const row of rowsFor("N", "host_id")) {
-  const reportedName = text(cell(row, "host"), "");
-  const hostID = text(cell(row, "host_id"), "");
-  if (reportedName && hostID) {
-    hostIdentityByName.set(reportedName.toLowerCase(), hostID);
+function addIdentityAlias(alias, identityKey) {
+  const normalizedAlias = text(alias, "").toLowerCase();
+  if (!normalizedAlias || !identityKey) {
+    return;
   }
+  const keys = identityKeysByAlias.get(normalizedAlias) ?? new Set();
+  keys.add(identityKey);
+  identityKeysByAlias.set(normalizedAlias, keys);
 }
 
-function ensureHost(hostname) {
-  const rawName = text(hostname, "");
-  if (!rawName) {
+function registerHostIP(ip, host) {
+  if (!ip || !host) {
+    return;
+  }
+  const hosts = hostsByIP.get(ip) ?? new Map();
+  hosts.set(host.key, host);
+  hostsByIP.set(ip, hosts);
+}
+
+function uniqueHostForIP(ip) {
+  const hosts = hostsByIP.get(ip);
+  return hosts?.size === 1 ? [...hosts.values()][0] : null;
+}
+
+function uniqueIdentityForAlias(alias) {
+  const keys = identityKeysByAlias.get(text(alias, "").toLowerCase());
+  return keys?.size === 1 ? [...keys][0] : "";
+}
+
+for (const row of rowsFor("N", "host_id")) {
+  const reportedHost = text(cell(row, "host"), "");
+  const hostID = text(cell(row, "host_id"), "");
+  const hostName = text(cell(row, "host_name"), "");
+  const identity = hostID || reportedHost;
+  if (!identity) {
+    continue;
+  }
+  const identityKey = identity.toLowerCase();
+  // With old metrics `host` was often the DNS/display name. Keep it as an
+  // alias only; a duplicate alias is deliberately not resolvable.
+  addIdentityAlias(identity, identityKey);
+  addIdentityAlias(reportedHost, identityKey);
+  hostMetadataByIdentity.set(identityKey, {
+    hostID: identity,
+    hostname: hostName || (hostID && reportedHost !== hostID ? reportedHost : ""),
+  });
+}
+
+function hostForReference(value) {
+  const raw = text(value, "");
+  if (!raw) {
     return null;
   }
-  const key = rawName.toLowerCase();
-  let host = hostsByName.get(key);
+  const normalized = raw.toLowerCase();
+  return hostsByIdentity.get(normalized) ??
+    hostsByIdentity.get(uniqueIdentityForAlias(normalized)) ??
+    null;
+}
+
+function ensureHost(hostReference, row = {}) {
+  const reportedHost = text(hostReference, "");
+  const explicitHostID = text(cell(row, "host_id"), "");
+  const explicitHostName = text(cell(row, "host_name"), "");
+  const resolvedIdentity = explicitHostID ||
+    uniqueIdentityForAlias(reportedHost) ||
+    reportedHost;
+  if (!resolvedIdentity) {
+    return null;
+  }
+  const key = resolvedIdentity.toLowerCase();
+  const metadata = hostMetadataByIdentity.get(key) ?? {};
+  let host = hostsByIdentity.get(key);
   if (!host) {
-    const hostID = hostIdentityByName.get(key) ?? rawName;
+    const hostID = metadata.hostID || resolvedIdentity;
+    const hostname = explicitHostName ||
+      metadata.hostname ||
+      (explicitHostID && reportedHost !== explicitHostID ? reportedHost : "");
     host = {
       key,
       hostID,
-      hostname: rawName,
-      displayName: hostID,
+      hostname,
+      displayName: hostname || hostID,
       addresses: [],
       interfaces: new Map(),
       listeners: [],
       disks: new Map(),
       zone: "",
       system: {},
+      hardware: {},
+      logicalCPUs: 0,
+      uptimeSeconds: 0,
+      load: { one: null, five: null, fifteen: null },
       memoryTotal: 0,
       memoryAvailable: 0,
     };
-    hostsByName.set(key, host);
+    hostsByIdentity.set(key, host);
+  } else if (explicitHostName && !host.hostname) {
+    host.hostname = explicitHostName;
+    host.displayName = explicitHostName;
   }
+  addIdentityAlias(reportedHost, key);
   return host;
 }
 
 for (const row of rowsFor("C", "ip")) {
   const ip = text(cell(row, "ip"), "");
-  const host = ensureHost(cell(row, "host"));
+  const host = ensureHost(cell(row, "host"), row);
   if (!ip || !host) {
     continue;
   }
@@ -317,11 +403,11 @@ for (const row of rowsFor("C", "ip")) {
     companyPublic: isTrue(cell(row, "company_public")),
   };
   host.addresses.push(item);
-  hostsByIP.set(ip, host);
+  registerHostIP(ip, host);
 }
 
 for (const row of rowsFor("D", "os_name")) {
-  const host = ensureHost(cell(row, "host"));
+  const host = ensureHost(cell(row, "host"), row);
   if (!host) {
     continue;
   }
@@ -334,21 +420,21 @@ for (const row of rowsFor("D", "os_name")) {
 }
 
 for (const row of rowsFor("E", "host")) {
-  const host = ensureHost(cell(row, "host"));
+  const host = ensureHost(cell(row, "host"), row);
   if (host) {
     host.memoryTotal = Math.max(host.memoryTotal, number(row.__value));
   }
 }
 
 for (const row of rowsFor("F", "host")) {
-  const host = ensureHost(cell(row, "host"));
+  const host = ensureHost(cell(row, "host"), row);
   if (host) {
     host.memoryAvailable = Math.max(host.memoryAvailable, number(row.__value));
   }
 }
 
 for (const row of rowsFor("G", "mount_point")) {
-  const host = ensureHost(cell(row, "host"));
+  const host = ensureHost(cell(row, "host"), row);
   if (!host) {
     continue;
   }
@@ -363,7 +449,7 @@ for (const row of rowsFor("G", "mount_point")) {
 }
 
 for (const row of rowsFor("H", "mount_point")) {
-  const host = ensureHost(cell(row, "host"));
+  const host = ensureHost(cell(row, "host"), row);
   if (!host) {
     continue;
   }
@@ -380,7 +466,7 @@ for (const row of rowsFor("H", "mount_point")) {
 }
 
 for (const row of rowsFor("I", "interface")) {
-  const host = ensureHost(cell(row, "host"));
+  const host = ensureHost(cell(row, "host"), row);
   if (!host) {
     continue;
   }
@@ -394,7 +480,7 @@ for (const row of rowsFor("I", "interface")) {
 }
 
 for (const row of rowsFor("J", "port")) {
-  const host = ensureHost(cell(row, "host"));
+  const host = ensureHost(cell(row, "host"), row);
   if (!host) {
     continue;
   }
@@ -404,6 +490,78 @@ for (const row of rowsFor("J", "port")) {
     process: text(cell(row, "process"), "unknown"),
     bindIP: text(cell(row, "bind_ip"), "0.0.0.0"),
   });
+}
+
+for (const row of rowsFor("O", "cpu_model")) {
+  const host = ensureHost(cell(row, "host"), row);
+  if (!host) {
+    continue;
+  }
+  host.hardware = {
+    cpuModel: text(cell(row, "cpu_model"), ""),
+    virtualization: text(cell(row, "virtualization"), ""),
+    container: text(cell(row, "container"), ""),
+  };
+}
+
+for (const row of rowsFor("P", "host")) {
+  const host = ensureHost(cell(row, "host"), row);
+  if (host) {
+    host.logicalCPUs = Math.max(host.logicalCPUs, number(row.__value));
+  }
+}
+
+for (const row of rowsFor("Q", "host")) {
+  const host = ensureHost(cell(row, "host"), row);
+  if (host) {
+    host.uptimeSeconds = Math.max(host.uptimeSeconds, number(row.__value));
+  }
+}
+
+for (const [refId, loadKey] of [["R", "one"], ["S", "five"], ["T", "fifteen"]]) {
+  for (const row of rowsFor(refId, "host")) {
+    const host = ensureHost(cell(row, "host"), row);
+    if (host) {
+      host.load[loadKey] = number(row.__value);
+    }
+  }
+}
+
+for (const row of rowsFor("U", "link_state")) {
+  const host = ensureHost(cell(row, "host"), row);
+  if (!host) {
+    continue;
+  }
+  const name = text(cell(row, "interface"));
+  const networkInterface = host.interfaces.get(name) ?? {
+    name,
+    macAddress: "",
+    mtu: "",
+    flags: "",
+  };
+  networkInterface.linkState = text(cell(row, "link_state"), "");
+  host.interfaces.set(name, networkInterface);
+}
+
+for (const row of rowsFor("V", "link_state")) {
+  const host = ensureHost(cell(row, "host"), row);
+  if (!host) {
+    continue;
+  }
+  const name = text(cell(row, "interface"));
+  const networkInterface = host.interfaces.get(name) ?? {
+    name,
+    macAddress: "",
+    mtu: "",
+    flags: "",
+  };
+  networkInterface.linkState = networkInterface.linkState ||
+    text(cell(row, "link_state"), "");
+  networkInterface.speedBPS = Math.max(
+    number(networkInterface.speedBPS),
+    number(row.__value)
+  );
+  host.interfaces.set(name, networkInterface);
 }
 
 function choosePrimaryAddress(addresses, zone) {
@@ -426,7 +584,7 @@ function choosePrimaryAddress(addresses, zone) {
   })[0];
 }
 
-for (const host of hostsByName.values()) {
+for (const host of hostsByIdentity.values()) {
   const placementAddresses = host.addresses.filter((address) =>
     !isVirtualPlacementInterface(address.interface)
   );
@@ -506,8 +664,17 @@ function ensureHostNode(host) {
   return node;
 }
 
-function ensureEndpointNode(ip, hostname, zone, subnet, observer = "", isLocal = false, companyPublic = false) {
-  const observerHost = hostsByName.get(text(observer, "").toLowerCase());
+function ensureEndpointNode(
+  ip,
+  hostname,
+  zone,
+  subnet,
+  observer = "",
+  isLocal = false,
+  companyPublic = false,
+  stableIdentity = ""
+) {
+  const observerHost = hostForReference(observer);
   if (isLocal && observerHost) {
     return ensureHostNode(observerHost);
   }
@@ -520,7 +687,35 @@ function ensureEndpointNode(ip, hostname, zone, subnet, observer = "", isLocal =
     return ensureHostNode(observerHost);
   }
 
-  const knownHost = hostsByIP.get(ip) ?? hostsByName.get(text(hostname, "").toLowerCase());
+  let explicitHost = null;
+  if (stableIdentity) {
+    explicitHost = hostForReference(stableIdentity) ?? ensureHost(stableIdentity, {
+      host_id: stableIdentity,
+      host_name: hostname,
+    });
+    if (explicitHost && ip && !explicitHost.addresses.some((address) => address.ip === ip)) {
+      const normalizedZone = normalizeZone(zone, ip);
+      const reportedSubnet = text(subnet, normalizedZone === "internal" ? "private" : "");
+      const normalizedSubnet = normalizedZone === "internal" && reportedSubnet === "private"
+        ? fallbackPrivateSubnet(ip)
+        : reportedSubnet;
+      const address = {
+        ip,
+        cidr: ip,
+        subnet: normalizedSubnet,
+        subnetInferred: normalizedZone === "internal" && reportedSubnet === "private",
+        zone: normalizedZone,
+        interface: "observed",
+        companyPublic,
+      };
+      explicitHost.addresses.push(address);
+      explicitHost.primaryAddress = explicitHost.primaryAddress ?? address;
+      explicitHost.zone = explicitHost.zone || normalizedZone;
+      explicitHost.companyPublic = explicitHost.companyPublic || companyPublic;
+      registerHostIP(ip, explicitHost);
+    }
+  }
+  const knownHost = explicitHost ?? uniqueHostForIP(ip) ?? hostForReference(hostname);
   if (knownHost) {
     knownHost.companyPublic = knownHost.companyPublic || companyPublic;
     return ensureHostNode(knownHost);
@@ -559,7 +754,7 @@ function ensureEndpointNode(ip, hostname, zone, subnet, observer = "", isLocal =
   return node;
 }
 
-for (const host of hostsByName.values()) {
+for (const host of hostsByIdentity.values()) {
   if (host.addresses.length > 0) {
     ensureHostNode(host);
   }
@@ -616,8 +811,8 @@ for (const row of rowsFor("M", "gateway_ip")) {
 }
 
 const flowLabelNames = [
-  "observer", "source_host", "source_ip", "source_company_public", "source_local", "source_zone", "source_subnet", "source_process",
-  "target_host", "target_ip", "target_company_public", "target_local", "target_zone", "target_subnet", "target_process", "protocol", "target_port",
+  "observer", "observer_name", "source_id", "source_host", "source_ip", "source_company_public", "source_local", "source_zone", "source_subnet", "source_process",
+  "target_id", "target_host", "target_ip", "target_company_public", "target_local", "target_zone", "target_subnet", "target_process", "protocol", "target_port",
   "gateway_host", "gateway_ip", "gateway_zone", "gateway_subnet", "gateway_interface",
 ];
 const transmitByFlow = new Map();
@@ -639,7 +834,8 @@ function ensureFlowNodes(row) {
     cell(row, "source_subnet"),
     observer,
     isTrue(cell(row, "source_local")),
-    isTrue(cell(row, "source_company_public"))
+    isTrue(cell(row, "source_company_public")),
+    text(cell(row, "source_id"), "")
   );
   const targetNode = ensureEndpointNode(
     targetIP,
@@ -648,7 +844,8 @@ function ensureFlowNodes(row) {
     cell(row, "target_subnet"),
     observer,
     isTrue(cell(row, "target_local")),
-    isTrue(cell(row, "target_company_public"))
+    isTrue(cell(row, "target_company_public")),
+    text(cell(row, "target_id"), "")
   );
   const gatewayIP = text(cell(row, "gateway_ip"), "");
   const gatewayNode = gatewayIP
@@ -866,9 +1063,9 @@ for (const direction of directionalFlows.values()) {
 }
 
 const pathLabelNames = [
-  "observer", "path_id", "source_host", "source_ip", "source_zone", "source_subnet",
-  "via_host", "via_ingress_ip", "via_egress_ip", "via_zone", "via_subnet",
-  "target_host", "target_ip", "target_zone", "target_subnet", "process", "confidence",
+  "observer", "observer_name", "path_id", "source_id", "source_host", "source_ip", "source_zone", "source_subnet",
+  "via_id", "via_host", "via_ingress_ip", "via_egress_ip", "via_zone", "via_subnet",
+  "target_id", "target_host", "target_ip", "target_zone", "target_subnet", "process", "confidence",
   "ingress_protocol", "ingress_port", "egress_protocol", "egress_port",
 ];
 const transmitByPath = new Map();
@@ -885,7 +1082,11 @@ for (const row of rowsFor("K", "path_id")) {
     text(cell(row, "source_ip"), ""),
     cell(row, "source_host"),
     cell(row, "source_zone"),
-    cell(row, "source_subnet")
+    cell(row, "source_subnet"),
+    "",
+    false,
+    false,
+    text(cell(row, "source_id"), "")
   );
   const viaIngressIP = text(cell(row, "via_ingress_ip"), "");
   const viaEgressIP = text(cell(row, "via_egress_ip"), viaIngressIP);
@@ -893,13 +1094,21 @@ for (const row of rowsFor("K", "path_id")) {
     viaIngressIP || viaEgressIP,
     cell(row, "via_host"),
     cell(row, "via_zone"),
-    cell(row, "via_subnet")
+    cell(row, "via_subnet"),
+    "",
+    false,
+    false,
+    text(cell(row, "via_id"), "")
   );
   const targetNode = ensureEndpointNode(
     text(cell(row, "target_ip"), ""),
     cell(row, "target_host"),
     cell(row, "target_zone"),
-    cell(row, "target_subnet")
+    cell(row, "target_subnet"),
+    "",
+    false,
+    false,
+    text(cell(row, "target_id"), "")
   );
   const path = {
     pathID,
@@ -1370,6 +1579,8 @@ function hostTooltip(node) {
       networkInterface.macAddress,
       networkInterface.mtu ? `MTU ${networkInterface.mtu}` : "",
       networkInterface.flags,
+      networkInterface.linkState ? `link ${networkInterface.linkState}` : "",
+      networkInterface.speedBPS ? formatBitRate(networkInterface.speedBPS) : "",
     ].filter(Boolean).join(", ");
     return `${escapeHtml(networkInterface.name)}: ${escapeHtml(addresses || "no address")}${details ? ` (${escapeHtml(details)})` : ""}`;
   });
@@ -1397,6 +1608,23 @@ function hostTooltip(node) {
       ? `OS: ${escapeHtml(host.system.osName)} ${escapeHtml(host.system.osVersion)} (${escapeHtml(host.system.architecture)})`
       : "",
     host.system.kernel ? `Kernel: ${escapeHtml(host.system.kernel)}` : "",
+    host.hardware.cpuModel
+      ? `CPU: ${escapeHtml(host.hardware.cpuModel)}${host.logicalCPUs ? ` (${escapeHtml(host.logicalCPUs)} logical)` : ""}`
+      : host.logicalCPUs ? `Logical CPUs: ${escapeHtml(host.logicalCPUs)}` : "",
+    host.hardware.virtualization || host.hardware.container
+      ? `Placement: ${escapeHtml([
+        host.hardware.virtualization,
+        host.hardware.container,
+      ].filter(Boolean).join(" / "))}`
+      : "",
+    host.uptimeSeconds ? `Uptime: ${escapeHtml(formatDuration(host.uptimeSeconds))}` : "",
+    host.load.one !== null || host.load.five !== null || host.load.fifteen !== null
+      ? `Load 1/5/15: ${escapeHtml([
+        host.load.one,
+        host.load.five,
+        host.load.fifteen,
+      ].map((value) => value === null ? "n/a" : Number(value).toFixed(2)).join(" / "))}`
+      : "",
     host.memoryTotal
       ? `Memory: ${escapeHtml(formatBytes(memoryUsed))} / ${escapeHtml(formatBytes(host.memoryTotal))} (${escapeHtml(formatBytes(host.memoryAvailable))} available)`
       : "",

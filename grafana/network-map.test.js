@@ -154,6 +154,28 @@ const listeners = [
   { host: "edge-agent-01", bind_ip: "0.0.0.0", port: "443", process: "nginx", protocol: "tcp", Value: 1 },
   { host: "db-01", bind_ip: "10.42.2.20", port: "5432", process: "postgres", protocol: "tcp", Value: 1 },
 ];
+const hardware = hostNames.map((host) => ({
+  host,
+  cpu_model: "Example Xeon",
+  virtualization: "kvm",
+  container: "",
+  Value: 1,
+}));
+const logicalCPUs = hostNames.map((host) => ({ host, Value: 4 }));
+const uptime = hostNames.map((host) => ({ host, Value: 172800 }));
+const load1 = hostNames.map((host) => ({ host, Value: 0.25 }));
+const load5 = hostNames.map((host) => ({ host, Value: 0.2 }));
+const load15 = hostNames.map((host) => ({ host, Value: 0.15 }));
+const interfaceLinks = interfaces.map((row) => ({
+  host: row.host,
+  interface: row.interface,
+  link_state: "up",
+  Value: 1,
+}));
+const interfaceSpeeds = interfaceLinks.map((row) => ({
+  ...row,
+  Value: 1_000_000_000,
+}));
 const inferredPaths = [{
   observer: "edge-agent-01", path_id: "a1b2c3d4", source_host: "external-client", source_ip: "198.51.100.54", source_zone: "external", source_subnet: "",
   via_host: "edge-agent-01", via_ingress_ip: "10.42.1.61", via_egress_ip: "10.42.1.61", via_zone: "internal", via_subnet: "10.42.1.0/24",
@@ -211,7 +233,9 @@ const context = {
         frame("A", flows), frame("B", transmit), frame("C", hosts), frame("D", systems),
         frame("E", memoryTotal), frame("F", memoryAvailable), frame("G", diskTotal), frame("H", diskAvailable),
         frame("I", interfaces), frame("J", listeners), frame("K", inferredPaths), frame("L", inferredTransmit),
-        frame("M", gateways), frame("N", identities),
+        frame("M", gateways), frame("N", identities), frame("O", hardware), frame("P", logicalCPUs),
+        frame("Q", uptime), frame("R", load1), frame("S", load5), frame("T", load15),
+        frame("U", interfaceLinks), frame("V", interfaceSpeeds),
       ],
     },
   },
@@ -241,7 +265,10 @@ assert(
 assert(graph.data.length === 11, `expected 11 nodes including two agentless gateways, got ${graph.data.length}`);
 assert(directLinks.length === 11, `expected 11 grouped directional arrows, got ${directLinks.length}`);
 assert(inferredLinks.length === 2, `expected two separate inferred route segments, got ${inferredLinks.length}`);
-assert(graph.data.find((node) => node.id === "host:api.example.test").name === "app-agent-01", "local host_id was not preferred over reverse DNS name");
+assert(
+  graph.data.find((node) => node.id === "host:app-agent-01").name === "api.example.test",
+  "stable host_id was not used as identity while keeping the old host label for display"
+);
 assert(graph.data.every((node) => [0, 1, 2, 3, 4].includes(node.category)), "node category is outside the five topology classes");
 assert(graph.data.every((node) => Number.isFinite(node.x) && Number.isFinite(node.y)), "node coordinates must be finite");
 assert(new Set(graph.data.map((node) => `${node.x}|${node.y}`)).size === graph.data.length, "nodes overlap at identical coordinates");
@@ -253,7 +280,7 @@ assert(
   "tooltip must remain enterable for one second and then hide when it is not hovered"
 );
 
-const ag = graph.data.find((node) => node.id === "host:api.example.test");
+const ag = graph.data.find((node) => node.id === "host:app-agent-01");
 const core = graph.data.find((node) => node.id === "host:edge-agent-01");
 const db = graph.data.find((node) => node.id === "host:db-01");
 const corporatePublic = graph.data.find((node) => node.id === "host:public-agent-01");
@@ -360,7 +387,7 @@ const cgnatContext = {
   grafana: { theme: { isDark: true } },
 };
 const cgnatGraph = new Function("context", panel.options.getOption)(cgnatContext).series[0];
-const cgnatAgent = cgnatGraph.data.find((node) => node.id === "host:cgnat-agent.test");
+const cgnatAgent = cgnatGraph.data.find((node) => node.id === "host:cgnat-pc");
 const cgnatGateway = cgnatGraph.data.find((node) => node.id === "ip:100.100.1.1");
 assert(
   cgnatAgent.zone === "internal" &&
@@ -370,7 +397,7 @@ assert(
   `CGNAT workstation was not placed below its gateway: ${JSON.stringify(cgnatAgent)}`
 );
 
-const agToCore = directLinks.find((link) => link.source === "host:api.example.test" && link.target === "host:edge-agent-01");
+const agToCore = directLinks.find((link) => link.source === "host:app-agent-01" && link.target === "host:edge-agent-01");
 assert(agToCore && agToCore.details.length === 2, "protocols in one direction must share one arrow");
 assert(agToCore.active === 2, `duplicate observers inflated grouped active count to ${agToCore.active}`);
 assert(agToCore.details.some((detail) => detail.targetPort === "443") && agToCore.details.some((detail) => detail.targetPort === "80"), "grouped arrow lost protocol details");
@@ -378,13 +405,13 @@ assert(graph.links.some((link) => link.kind === "direct" && link.source === "ip:
 assert(graph.links.some((link) => link.kind === "inferred" && link.source === "ip:198.51.100.54" && link.target === "host:edge-agent-01"), "inferred route must remain separate from an existing direct arrow");
 assert(graph.links.some((link) => link.kind === "direct" && link.source === "host:edge-agent-01" && link.target === "ip:10.42.2.1"), "gateway ingress segment is missing");
 assert(graph.links.some((link) => link.kind === "direct" && link.source === "ip:10.42.2.1" && link.target === "host:db-01"), "gateway egress segment is missing");
-assert(graph.links.some((link) => link.kind === "topology" && link.source === "ip:10.42.1.1" && link.target === "host:api.example.test"), "subnet placement edge to the default gateway is missing");
+assert(graph.links.some((link) => link.kind === "topology" && link.source === "ip:10.42.1.1" && link.target === "host:app-agent-01"), "subnet placement edge to the default gateway is missing");
 assert(graph.links.some((link) => link.kind === "topology" && link.source === "ip:10.42.2.1" && link.target === "host:db-01"), "routed subnet placement edge is missing");
-assert(!graph.links.some((link) => link.kind === "direct" && link.source === "host:api.example.test" && link.target === "ip:155.212.204.7"), "internal agent still bypasses its gateway on an external flow");
+assert(!graph.links.some((link) => link.kind === "direct" && link.source === "host:app-agent-01" && link.target === "ip:155.212.204.7"), "internal agent still bypasses its gateway on an external flow");
 assert(graph.links.some((link) => link.kind === "direct" && link.source === "ip:10.42.1.1" && link.target === "host:public-agent-01"), "gateway to company external egress segment is missing");
 const companyToInternet = graph.links.find((link) => link.kind === "direct" && link.source === "host:public-agent-01" && link.target === "ip:155.212.204.7");
 assert(companyToInternet && companyToInternet.details.some((detail) => detail.egressPublicIPs.includes("203.0.113.60")), "company external to Internet segment or public egress evidence is missing");
-const gatewaySegment = graph.links.find((link) => link.kind === "direct" && link.source === "host:api.example.test" && link.target === "ip:10.42.1.1");
+const gatewaySegment = graph.links.find((link) => link.kind === "direct" && link.source === "host:app-agent-01" && link.target === "ip:10.42.1.1");
 const gatewaySegmentTooltip = option.tooltip.formatter({ dataType: "edge", data: gatewaySegment });
 assert(
   gatewaySegmentTooltip.includes("Full route to final address") &&
@@ -616,7 +643,18 @@ assert(
 const inferredTooltip = option.tooltip.formatter({ dataType: "edge", data: inferredLinks[0] });
 assert(inferredTooltip.includes("Inferred multi-host path") && inferredTooltip.includes("nginx"), "inferred route tooltip is incomplete");
 const hostTooltip = option.tooltip.formatter({ dataType: "node", data: graph.data.find((node) => node.id === "host:edge-agent-01") });
-assert(hostTooltip.includes("Debian GNU/Linux") && hostTooltip.includes("Open ports") && hostTooltip.includes("eth0") && hostTooltip.includes("MTU 1500") && hostTooltip.includes("Disks"), "host tooltip is missing collected parameters");
+assert(
+  hostTooltip.includes("Debian GNU/Linux") &&
+    hostTooltip.includes("Example Xeon") &&
+    hostTooltip.includes("Uptime: 2d") &&
+    hostTooltip.includes("Load 1/5/15") &&
+    hostTooltip.includes("1.0 Gb/s") &&
+    hostTooltip.includes("Open ports") &&
+    hostTooltip.includes("eth0") &&
+    hostTooltip.includes("MTU 1500") &&
+    hostTooltip.includes("Disks"),
+  "host tooltip is missing system, hardware, load, link-speed, or service parameters"
+);
 const serializedHostNode = {
   ...graph.data.find((node) => node.id === "host:edge-agent-01"),
   host: { interfaces: {}, disks: {} },
@@ -778,25 +816,127 @@ assert(
     targetsByRef.get("M").expr.includes('observer=~"${host:pipe}"'),
   "selected Host filter does not remove unrelated agents and gateways from the map"
 );
+assert(
+  ["A", "B"].every((refId) =>
+    targetsByRef.get(refId).expr.includes("observer_name") &&
+    targetsByRef.get(refId).expr.includes("source_id") &&
+    targetsByRef.get(refId).expr.includes("target_id")
+  ) &&
+    ["K", "L"].every((refId) =>
+      targetsByRef.get(refId).expr.includes("observer_name") &&
+      targetsByRef.get(refId).expr.includes("source_id") &&
+      targetsByRef.get(refId).expr.includes("via_id") &&
+      targetsByRef.get(refId).expr.includes("target_id")
+    ) &&
+    targetsByRef.get("M").expr.includes("observer_name") &&
+    ["C", "D", "E", "F", "G", "H", "I", "J", "N", "O", "P", "Q", "R", "S", "T", "U", "V"].every((refId) =>
+      targetsByRef.get(refId).expr.includes("host_name")
+    ),
+  "dashboard queries drop stable endpoint IDs or display-only host_name labels"
+);
 const freshAgentsPanel = dashboard.panels.find((candidate) => candidate.id === 1);
 const interfacePanel = dashboard.panels.find((candidate) => candidate.id === 8);
 const listenerPanel = dashboard.panels.find((candidate) => candidate.id === 9);
+const machinePanel = dashboard.panels.find((candidate) => candidate.id === 11);
+const linkSpeedPanel = dashboard.panels.find((candidate) => candidate.id === 12);
 assert(
-  freshAgentsPanel.targets[0].expr.includes("< 3900") &&
+  freshAgentsPanel.targets[0].expr.includes("< 180") &&
     interfacePanel.targets[0].expr.includes('host=~"${host:pipe}"') &&
     listenerPanel.targets[0].expr.includes('host=~"${host:pipe}"') &&
+    machinePanel?.targets.some((target) => target.expr.includes("dnsnetscapeatlas_host_hardware_info")) &&
+    machinePanel?.targets.some((target) => target.expr.includes("dnsnetscapeatlas_host_uptime_seconds")) &&
+    linkSpeedPanel?.targets.some((target) => target.expr.includes("dnsnetscapeatlas_network_interface_speed_bits_per_second")) &&
     dashboard.panels.every((dashboardPanel) =>
       (dashboardPanel.targets ?? []).every((target) =>
         !target.expr?.includes("${host:regex}")
       )
     ),
-  "hourly freshness or host filtering is inconsistent outside the map"
+  "three-minute freshness window or host filtering is inconsistent outside the map"
 );
 
 const repeatedGraph = new Function("context", panel.options.getOption)(context).series[0];
 assert(
   JSON.stringify(graph.data.map(({ id, x, y }) => ({ id, x, y }))) === JSON.stringify(repeatedGraph.data.map(({ id, x, y }) => ({ id, x, y }))),
   "node positions changed for identical data"
+);
+
+const duplicateNameHosts = [
+  {
+    ip: "10.77.1.10", host: "node-a", host_name: "shared-hostname",
+    zone: "internal", interface: "eth0", cidr: "10.77.1.10/24",
+    subnet: "10.77.1.0/24", company_public: "false", Value: 1,
+  },
+  {
+    ip: "10.77.1.11", host: "node-b", host_name: "shared-hostname",
+    zone: "internal", interface: "eth0", cidr: "10.77.1.11/24",
+    subnet: "10.77.1.0/24", company_public: "false", Value: 1,
+  },
+  {
+    ip: "10.77.1.99", host: "node-a", host_name: "shared-hostname",
+    zone: "internal", interface: "lo", cidr: "10.77.1.99/32",
+    subnet: "10.77.1.99/32", company_public: "false", Value: 1,
+  },
+  {
+    ip: "10.77.1.99", host: "node-b", host_name: "shared-hostname",
+    zone: "internal", interface: "lo", cidr: "10.77.1.99/32",
+    subnet: "10.77.1.99/32", company_public: "false", Value: 1,
+  },
+];
+const duplicateNameFlows = [
+  flow({
+    observer: "node-a", observer_name: "shared-hostname",
+    source_id: "node-a", source_host: "shared-hostname", source_ip: "10.77.1.10",
+    target_id: "node-b", target_host: "shared-hostname", target_ip: "10.77.1.11",
+    target_port: "8443",
+  }),
+  flow({
+    observer: "node-a", observer_name: "shared-hostname",
+    source_id: "node-a", source_host: "shared-hostname", source_ip: "10.77.1.99",
+    target_id: "node-b", target_host: "shared-hostname", target_ip: "10.77.1.99",
+    target_port: "9443",
+  }),
+];
+const duplicateNameContext = {
+  ...context,
+  panel: {
+    ...context.panel,
+    data: {
+      series: [
+        frame("A", duplicateNameFlows),
+        frame("B", duplicateNameFlows.map((row) => ({ ...row, Value: 1024 }))),
+        frame("C", duplicateNameHosts),
+        frame("N", duplicateNameHosts.map((row) => ({
+          host: row.host,
+          host_id: row.host,
+          host_name: row.host_name,
+          zone: row.zone,
+          Value: 1,
+        }))),
+      ],
+    },
+  },
+};
+const duplicateNameGraph = new Function("context", panel.options.getOption)(duplicateNameContext).series[0];
+const duplicateNameNodes = duplicateNameGraph.data.filter((node) =>
+  node.id === "host:node-a" || node.id === "host:node-b"
+);
+assert(
+  duplicateNameNodes.length === 2 &&
+    duplicateNameNodes.every((node) => node.displayName === "shared-hostname"),
+  "duplicate host_name labels collapsed stable host identities"
+);
+assert(
+  duplicateNameGraph.links.some((link) =>
+    link.kind === "direct" &&
+    link.source === "host:node-a" &&
+    link.target === "host:node-b"
+  ),
+  "flow between stable hosts with a duplicate display hostname was lost"
+);
+assert(
+  JSON.stringify(duplicateNameGraph.data.map(({ id, x, y }) => ({ id, x, y }))) ===
+    JSON.stringify(new Function("context", panel.options.getOption)(duplicateNameContext).series[0].data.map(({ id, x, y }) => ({ id, x, y }))),
+  "duplicate-host topology is not deterministic"
 );
 
 console.log(`network map: ${graph.data.length} nodes, ${directLinks.length} grouped arrows, ${inferredLinks.length} inferred segments`);

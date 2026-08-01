@@ -27,7 +27,7 @@ import (
 	"time"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 type Config struct {
 	HostID                   string              `json:"host_id"`
@@ -45,6 +45,7 @@ type Config struct {
 	RequestTimeoutSecs       int                 `json:"request_timeout_seconds"`
 	ReverseDNS               ReverseDNSConfig    `json:"reverse_dns"`
 	PathInference            PathInferenceConfig `json:"path_inference"`
+	Discovery                DiscoveryConfig     `json:"discovery"`
 	FlowFilter               FlowFilterConfig    `json:"flow_filter"`
 	Networks                 map[string][]string `json:"networks,omitempty"`
 	KnownHosts               []KnownHost         `json:"known_hosts"`
@@ -101,6 +102,7 @@ type HostSnapshot struct {
 	IPs        []string                   `json:"ips"`
 	Interfaces []NetworkInterfaceSnapshot `json:"interfaces"`
 	System     SystemSnapshot             `json:"system"`
+	Extended   ExtendedSystemSnapshot     `json:"extended_system"`
 	Disks      []DiskVolume               `json:"disks"`
 	LastSeen   time.Time                  `json:"last_seen"`
 }
@@ -220,19 +222,26 @@ type Snapshot struct {
 	Listeners     []Listener           `json:"listeners"`
 	Flows         []FlowRecord         `json:"flows"`
 	InferredPaths []InferredPathRecord `json:"inferred_paths"`
+	Discovery     DiscoverySnapshot    `json:"discovery"`
 	Day           string               `json:"day"`
 	Observed      time.Time            `json:"observed_at"`
 	Version       string               `json:"version"`
 }
 
 type AgentState struct {
-	Day                         string                         `json:"day"`
-	Flows                       map[string]*FlowRecord         `json:"flows"`
-	InferredPaths               map[string]*InferredPathRecord `json:"inferred_paths,omitempty"`
-	SocketCounters              map[string]SocketCounter       `json:"socket_counters,omitempty"`
-	HostnameCache               map[string]HostnameCacheEntry  `json:"hostname_cache,omitempty"`
-	LastAutomaticMetricsAttempt time.Time                      `json:"last_automatic_metrics_attempt,omitempty"`
-	NextAutomaticMetricsAttempt time.Time                      `json:"next_automatic_metrics_attempt,omitempty"`
+	Day                         string                               `json:"day"`
+	Flows                       map[string]*FlowRecord               `json:"flows"`
+	InferredPaths               map[string]*InferredPathRecord       `json:"inferred_paths,omitempty"`
+	SocketCounters              map[string]SocketCounter             `json:"socket_counters,omitempty"`
+	HostnameCache               map[string]HostnameCacheEntry        `json:"hostname_cache,omitempty"`
+	Discovery                   DiscoverySnapshot                    `json:"discovery,omitempty"`
+	DiscoverySiteContent        map[string]DiscoverySiteContentState `json:"discovery_site_content,omitempty"`
+	LastDiscoveryAt             time.Time                            `json:"last_discovery_at,omitempty"`
+	DiscoveryConfigFingerprint  string                               `json:"discovery_config_fingerprint,omitempty"`
+	ExtendedSystem              ExtendedSystemSnapshot               `json:"extended_system,omitempty"`
+	LastExtendedSystemAt        time.Time                            `json:"last_extended_system_at,omitempty"`
+	LastAutomaticMetricsAttempt time.Time                            `json:"last_automatic_metrics_attempt,omitempty"`
+	NextAutomaticMetricsAttempt time.Time                            `json:"next_automatic_metrics_attempt,omitempty"`
 }
 
 type HostnameCacheEntry struct {
@@ -351,8 +360,9 @@ const (
 	maxConcurrentReverseDNSLookups       = 8
 	defaultMaxInferredPathsPerSnapshot   = 256
 	maxRetainedInferredPaths             = 2048
-	minAutomaticMetricsIntervalSeconds   = 3600
-	defaultMetricsJitterMinutes          = 60
+	defaultExtendedSystemIntervalSeconds = 300
+	minAutomaticMetricsIntervalSeconds   = 60
+	defaultMetricsJitterMinutes          = 1
 	defaultUpgradeRepository             = "Dpsley/DnsNetScapeAtlas"
 	defaultUpgradeTimeout                = 5 * time.Minute
 )
@@ -640,6 +650,7 @@ func collectCommand(args []string) error {
 	configPath := fs.String("config", defaultConfigPath(), "agent config JSON")
 	printOnly := fs.Bool("print", false, "print snapshot JSON")
 	send := fs.Bool("send", false, "push snapshot metrics to metrics_url")
+	noState := fs.Bool("no-state", false, "do not read or write the agent state (safe for a concurrent one-shot audit)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -649,18 +660,29 @@ func collectCommand(args []string) error {
 		return err
 	}
 
-	state, err := loadAgentState(cfg.StateFile)
+	state := newAgentState()
+	var stateLock *agentStateLock
+	if !*noState {
+		stateLock, err = acquireAgentStateLock(cfg.StateFile)
+		if err != nil {
+			return err
+		}
+		defer stateLock.Close()
+		state, err = loadAgentState(cfg.StateFile)
+		if err != nil {
+			return err
+		}
+	}
+
+	snapshot, err := collectSnapshot(cfg, &state, true)
 	if err != nil {
 		return err
 	}
 
-	snapshot, err := collectSnapshot(cfg, &state)
-	if err != nil {
-		return err
-	}
-
-	if err := saveAgentState(cfg.StateFile, state); err != nil {
-		return err
+	if !*noState {
+		if err := saveAgentState(cfg.StateFile, state); err != nil {
+			return err
+		}
 	}
 
 	if *printOnly || !*send {
@@ -690,6 +712,11 @@ func runCommand(args []string) error {
 		interval = 5 * time.Second
 	}
 
+	stateLock, err := acquireAgentStateLock(cfg.StateFile)
+	if err != nil {
+		return err
+	}
+	defer stateLock.Close()
 	state, err := loadAgentState(cfg.StateFile)
 	if err != nil {
 		return err
@@ -703,7 +730,7 @@ func runCommand(args []string) error {
 	log.Printf("next automatic metrics push: %s", state.NextAutomaticMetricsAttempt.Format(time.RFC3339))
 
 	for {
-		snapshot, err := collectSnapshot(cfg, &state)
+		snapshot, err := collectSnapshot(cfg, &state, false)
 		if err != nil {
 			log.Printf("collect failed: %v", err)
 			time.Sleep(interval)
@@ -745,15 +772,19 @@ func initialAutomaticMetricsPush(now time.Time, cfg CompiledConfig) time.Time {
 	if windowMinutes <= 0 {
 		windowMinutes = defaultMetricsJitterMinutes
 	}
-	if maximum := int(interval / time.Minute); windowMinutes > maximum {
-		windowMinutes = maximum
+	window := time.Duration(windowMinutes) * time.Minute
+	if window > interval {
+		window = interval
+	}
+	if window < time.Second {
+		window = time.Second
 	}
 	sum := sha256.Sum256([]byte(cfg.HostID))
 	var value uint64
 	for _, part := range sum[:8] {
 		value = value<<8 | uint64(part)
 	}
-	offset := time.Duration(value%uint64(windowMinutes)) * time.Minute
+	offset := time.Duration(value%uint64(window/time.Second)) * time.Second
 	intervalSeconds := int64(interval / time.Second)
 	candidate := time.Unix((now.UTC().Unix()/intervalSeconds)*intervalSeconds, 0).UTC().Add(offset)
 	if !candidate.After(now) {
@@ -791,7 +822,7 @@ func sampleConfigCommand() error {
 }
 
 func sampleConfig() Config {
-	reverseDNSEnabled := true
+	reverseDNSEnabled := false
 	autoDiscoverLocalSubnets := true
 	pathInferenceEnabled := true
 	return Config{
@@ -819,6 +850,7 @@ func sampleConfig() Config {
 			Enabled:             &pathInferenceEnabled,
 			MaxPathsPerSnapshot: defaultMaxInferredPathsPerSnapshot,
 		},
+		Discovery: defaultDiscoveryConfig(),
 		FlowFilter: FlowFilterConfig{
 			Mode:         "all",
 			IncludeCIDR:  []string{},
@@ -839,10 +871,13 @@ func loadConfig(path string) (CompiledConfig, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return CompiledConfig{}, err
 	}
-	if err := reconcileLocalSubnets(path, &cfg); err != nil {
+	if err := reconcileLocalSubnets(&cfg); err != nil {
 		return CompiledConfig{}, fmt.Errorf("discover local subnets: %w", err)
 	}
-	if cfg.HostID == "" {
+	autoHostID := strings.TrimSpace(cfg.HostID) == ""
+	autoHostName := strings.TrimSpace(cfg.HostName) == ""
+	var systemHostName string
+	if autoHostID || autoHostName {
 		host, err := os.Hostname()
 		if err != nil {
 			return CompiledConfig{}, fmt.Errorf("detect hostname: %w", err)
@@ -850,11 +885,15 @@ func loadConfig(path string) (CompiledConfig, error) {
 		if strings.TrimSpace(host) == "" {
 			return CompiledConfig{}, errors.New("detected hostname is empty")
 		}
-		cfg.HostID = host
+		systemHostName = strings.TrimSpace(host)
 	}
-	autoHostName := cfg.HostName == ""
+	if autoHostID {
+		interfaces, _ := collectNetworkInterfaces(nil, nil)
+		routes, _ := collectRoutes()
+		cfg.HostID = automaticHostID(systemHostName, interfaces, routes)
+	}
 	if autoHostName {
-		cfg.HostName = cfg.HostID
+		cfg.HostName = fallback(systemHostName, cfg.HostID)
 	}
 	if cfg.StateFile == "" {
 		cfg.StateFile = defaultAgentStatePath()
@@ -868,7 +907,7 @@ func loadConfig(path string) (CompiledConfig, error) {
 		cfg.RequestTimeoutSecs = 5
 	}
 	if cfg.ReverseDNS.Enabled == nil {
-		enabled := true
+		enabled := false
 		cfg.ReverseDNS.Enabled = &enabled
 	}
 	if cfg.ReverseDNS.TimeoutMilliseconds <= 0 {
@@ -890,6 +929,7 @@ func loadConfig(path string) (CompiledConfig, error) {
 	if cfg.PathInference.MaxPathsPerSnapshot <= 0 {
 		cfg.PathInference.MaxPathsPerSnapshot = defaultMaxInferredPathsPerSnapshot
 	}
+	cfg.Discovery = normalizeDiscoveryConfig(cfg.Discovery)
 	if cfg.MetricsService == "" {
 		cfg.MetricsService = "dnsnetscapeatlas-" + cfg.HostID
 	}
@@ -920,7 +960,11 @@ func loadConfig(path string) (CompiledConfig, error) {
 	}
 	cfg.Zone = normalizeConfiguredZone(cfg.Zone)
 
-	cc := CompiledConfig{Config: cfg, knownByIP: map[string]KnownHost{}, autoHostName: autoHostName}
+	cc := CompiledConfig{
+		Config:       cfg,
+		knownByIP:    map[string]KnownHost{},
+		autoHostName: autoHostName,
+	}
 	for i, host := range cc.KnownHosts {
 		if host.ID == "" {
 			host.ID = host.Name
@@ -992,8 +1036,7 @@ func loadConfig(path string) (CompiledConfig, error) {
 	return cc, nil
 }
 
-func reconcileLocalSubnets(path string, cfg *Config) error {
-	wasUnset := cfg.AutoDiscoverLocalSubnets == nil
+func reconcileLocalSubnets(cfg *Config) error {
 	enabled := cfg.AutoDiscoverLocalSubnets == nil || *cfg.AutoDiscoverLocalSubnets
 	if cfg.AutoDiscoverLocalSubnets == nil {
 		value := true
@@ -1007,12 +1050,93 @@ func reconcileLocalSubnets(path string, cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	discovered := localSubnetsFromInterfaces(interfaces)
-	if !wasUnset && stringSlicesEqual(discovered, uniqueStrings(cfg.LocalSubnets)) {
-		return nil
+	cfg.LocalSubnets = localSubnetsFromInterfaces(interfaces)
+	return nil
+}
+
+func automaticHostID(hostName string, interfaces []NetworkInterfaceSnapshot, routes []RouteInfo) string {
+	hostName = strings.TrimSpace(hostName)
+	if hostName == "" {
+		hostName = "unknown-host"
 	}
-	cfg.LocalSubnets = discovered
-	return atomicWriteJSON(path, cfg)
+	if ip := primaryIdentityIP(interfaces, routes); ip != "" {
+		return hostName + "@" + ip
+	}
+	return hostName
+}
+
+func primaryIdentityIP(interfaces []NetworkInterfaceSnapshot, routes []RouteInfo) string {
+	defaultInterfaces := map[string]int{}
+	for _, route := range routes {
+		if route.Destination == nil {
+			continue
+		}
+		ones, bits := route.Destination.Mask.Size()
+		if ones != 0 || (bits != 32 && bits != 128) || route.Interface == "" {
+			continue
+		}
+		if metric, exists := defaultInterfaces[route.Interface]; !exists || route.Metric < metric {
+			defaultInterfaces[route.Interface] = route.Metric
+		}
+	}
+
+	type candidate struct {
+		ip              string
+		priority        int
+		hasDefaultRoute bool
+		routeMetric     int
+	}
+	var candidates []candidate
+	for _, networkInterface := range interfaces {
+		routeMetric, hasDefaultRoute := defaultInterfaces[networkInterface.Name]
+		virtual := likelyVirtualInterface(networkInterface.Name)
+		for _, address := range networkInterface.Addresses {
+			ip := net.ParseIP(address.IP)
+			if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() {
+				continue
+			}
+			priority := 20
+			if ip.To4() == nil {
+				priority += 4
+			}
+			if !ip.IsPrivate() {
+				priority += 2
+			}
+			if virtual {
+				priority += 8
+			}
+			candidates = append(candidates, candidate{
+				ip: ip.String(), priority: priority,
+				hasDefaultRoute: hasDefaultRoute, routeMetric: routeMetric,
+			})
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].hasDefaultRoute != candidates[j].hasDefaultRoute {
+			return candidates[i].hasDefaultRoute
+		}
+		if candidates[i].hasDefaultRoute && candidates[i].routeMetric != candidates[j].routeMetric {
+			return candidates[i].routeMetric < candidates[j].routeMetric
+		}
+		if candidates[i].priority != candidates[j].priority {
+			return candidates[i].priority < candidates[j].priority
+		}
+		return candidates[i].ip < candidates[j].ip
+	})
+	if len(candidates) == 0 {
+		return ""
+	}
+	return candidates[0].ip
+}
+
+func likelyVirtualInterface(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range []string{"br-", "docker", "veth", "virbr", "vmnet", "vbox", "zt", "tailscale", "wg"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeConfiguredZone(zone string) string {
@@ -1032,7 +1156,7 @@ func parseNamedCIDR(name, cidr string) (NamedNet, error) {
 	return NamedNet{Name: name, Net: ipnet}, nil
 }
 
-func collectSnapshot(cfg CompiledConfig, state *AgentState) (Snapshot, error) {
+func collectSnapshot(cfg CompiledConfig, state *AgentState, forceDiscovery bool) (Snapshot, error) {
 	now := time.Now().UTC()
 	day := now.Format("2006-01-02")
 	if state.Day != day {
@@ -1051,6 +1175,10 @@ func collectSnapshot(cfg CompiledConfig, state *AgentState) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("collect network interfaces: %w", err)
 	}
+	if extendedSystemCollectionDue(state, now, forceDiscovery) {
+		state.ExtendedSystem = collectExtendedSystemSnapshot(interfaces)
+		state.LastExtendedSystemAt = now
+	}
 	cfg.HostName = resolveAutomaticHostName(cfg, state, interfaces, now, net.DefaultResolver)
 	ips := uniqueStrings(append(configuredLocalIPs(cfg), interfaceIPs(interfaces)...))
 	hostZone := resolvedHostZoneFromInterfaces(cfg, interfaces, configuredLocalIPs(cfg))
@@ -1059,6 +1187,28 @@ func collectSnapshot(cfg CompiledConfig, state *AgentState) (Snapshot, error) {
 	listeners, err := collectListeners()
 	if err != nil {
 		return Snapshot{}, err
+	}
+	discovery := DiscoverySnapshot{
+		Enabled:    false,
+		Vantage:    cfg.Discovery.Vantage,
+		ObservedAt: now,
+	}
+	if cfg.Discovery.Enabled {
+		if discoveryCollectionDue(cfg.Discovery, state, now, forceDiscovery) {
+			discoverySnapshot := collectDiscoverySnapshot(cfg.Discovery, listeners, now)
+			state.DiscoverySiteContent = markDiscoverySiteContentChanges(
+				&discoverySnapshot,
+				state.DiscoverySiteContent,
+				state.Discovery,
+				now,
+			)
+			state.Discovery = discoverySnapshot
+			state.LastDiscoveryAt = now
+			state.DiscoveryConfigFingerprint = discoveryConfigFingerprint(cfg.Discovery)
+		}
+		discovery = state.Discovery
+	} else {
+		discovery = disableDiscoveryState(cfg.Discovery, state, now)
 	}
 	sockets, err := collectSockets()
 	if err != nil {
@@ -1184,6 +1334,7 @@ func collectSnapshot(cfg CompiledConfig, state *AgentState) (Snapshot, error) {
 			IPs:        ips,
 			Interfaces: interfaces,
 			System:     collectSystemSnapshot(),
+			Extended:   state.ExtendedSystem,
 			Disks:      collectDiskVolumes(),
 			LastSeen:   now,
 		},
@@ -1191,10 +1342,62 @@ func collectSnapshot(cfg CompiledConfig, state *AgentState) (Snapshot, error) {
 		Listeners:     listeners,
 		Flows:         flows,
 		InferredPaths: paths,
+		Discovery:     discovery,
 		Day:           day,
 		Observed:      now,
 		Version:       version,
 	}, nil
+}
+
+func disableDiscoveryState(cfg DiscoveryConfig, state *AgentState, now time.Time) DiscoverySnapshot {
+	snapshot := DiscoverySnapshot{
+		Enabled:    false,
+		Vantage:    cfg.Vantage,
+		ObservedAt: now.UTC(),
+	}
+	if state == nil {
+		return snapshot
+	}
+	state.Discovery = snapshot
+	state.LastDiscoveryAt = time.Time{}
+	state.DiscoveryConfigFingerprint = discoveryConfigFingerprint(cfg)
+	return snapshot
+}
+
+func extendedSystemCollectionDue(state *AgentState, now time.Time, force bool) bool {
+	if force || state.LastExtendedSystemAt.IsZero() || now.Before(state.LastExtendedSystemAt) {
+		return true
+	}
+	return !now.Before(state.LastExtendedSystemAt.Add(defaultExtendedSystemIntervalSeconds * time.Second))
+}
+
+func discoveryCollectionDue(cfg DiscoveryConfig, state *AgentState, now time.Time, force bool) bool {
+	if !cfg.Enabled {
+		return false
+	}
+	if force || state.LastDiscoveryAt.IsZero() || state.Discovery.ObservedAt.IsZero() {
+		return true
+	}
+	if state.DiscoveryConfigFingerprint != discoveryConfigFingerprint(cfg) {
+		return true
+	}
+	if state.Discovery.Vantage != cfg.Vantage || now.Before(state.LastDiscoveryAt) {
+		return true
+	}
+	interval := time.Duration(cfg.IntervalSeconds) * time.Second
+	if interval <= 0 {
+		interval = time.Duration(defaultDiscoveryIntervalSeconds) * time.Second
+	}
+	return !now.Before(state.LastDiscoveryAt.Add(interval))
+}
+
+func discoveryConfigFingerprint(cfg DiscoveryConfig) string {
+	cfg = normalizeDiscoveryConfig(cfg)
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
 func resolvedHostZone(cfg CompiledConfig, ips []string) string {
@@ -2316,22 +2519,15 @@ func nodeForIP(cfg CompiledConfig, ip string, local bool) (string, string, strin
 }
 
 func loadAgentState(path string) (AgentState, error) {
-	state := AgentState{
-		Flows:          map[string]*FlowRecord{},
-		InferredPaths:  map[string]*InferredPathRecord{},
-		SocketCounters: map[string]SocketCounter{},
-		HostnameCache:  map[string]HostnameCacheEntry{},
-	}
+	state := newAgentState()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			state.Day = time.Now().UTC().Format("2006-01-02")
 			return state, nil
 		}
 		return state, err
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
-		state.Day = time.Now().UTC().Format("2006-01-02")
 		return state, nil
 	}
 	if err := json.Unmarshal(data, &state); err != nil {
@@ -2349,7 +2545,21 @@ func loadAgentState(path string) (AgentState, error) {
 	if state.HostnameCache == nil {
 		state.HostnameCache = map[string]HostnameCacheEntry{}
 	}
+	if state.DiscoverySiteContent == nil {
+		state.DiscoverySiteContent = map[string]DiscoverySiteContentState{}
+	}
 	return state, nil
+}
+
+func newAgentState() AgentState {
+	return AgentState{
+		Day:                  time.Now().UTC().Format("2006-01-02"),
+		Flows:                map[string]*FlowRecord{},
+		InferredPaths:        map[string]*InferredPathRecord{},
+		SocketCounters:       map[string]SocketCounter{},
+		HostnameCache:        map[string]HostnameCacheEntry{},
+		DiscoverySiteContent: map[string]DiscoverySiteContentState{},
+	}
 }
 
 func saveAgentState(path string, state AgentState) error {
@@ -2956,13 +3166,14 @@ func httpErrorSummary(body io.Reader) string {
 
 func prometheusMetrics(snapshot Snapshot) string {
 	var out strings.Builder
-	host := fallback(snapshot.Host.Name, snapshot.Host.ID)
-	base := map[string]string{"host": host}
+	hostID := fallback(snapshot.Host.ID, snapshot.Host.Name)
+	hostName := fallback(snapshot.Host.Name, snapshot.Host.ID)
+	base := map[string]string{"host": hostID, "host_name": hostName}
 	listeners := deduplicateListeners(snapshot.Listeners)
 
 	writePrometheusFamily(&out, "dnsnetscapeatlas_agent_info", "Agent identity and current network placement.", "gauge")
 	info := cloneLabels(base)
-	info["host_id"] = snapshot.Host.ID
+	info["host_id"] = hostID
 	info["zone"] = snapshot.Host.Zone
 	writePrometheusSample(&out, "dnsnetscapeatlas_agent_info", info, 1)
 	writePrometheusFamily(&out, "dnsnetscapeatlas_host_ip_info", "Individual IP addresses reported by each agent.", "gauge")
@@ -3006,7 +3217,8 @@ func prometheusMetrics(snapshot Snapshot) string {
 	writePrometheusFamily(&out, "dnsnetscapeatlas_gateway_info", "Gateways discovered from the agent route table; no agent on the gateway is required.", "gauge")
 	for _, gateway := range snapshot.Gateways {
 		labels := map[string]string{
-			"observer":           host,
+			"observer":           hostID,
+			"observer_name":      hostName,
 			"gateway_host":       fallback(gateway.Name, gateway.IP),
 			"gateway_ip":         gateway.IP,
 			"gateway_zone":       gateway.Zone,
@@ -3029,6 +3241,38 @@ func prometheusMetrics(snapshot Snapshot) string {
 	writePrometheusSample(&out, "dnsnetscapeatlas_host_memory_total_bytes", base, snapshot.Host.System.MemoryTotalBytes)
 	writePrometheusFamily(&out, "dnsnetscapeatlas_host_memory_available_bytes", "Memory available for starting new applications without swapping.", "gauge")
 	writePrometheusSample(&out, "dnsnetscapeatlas_host_memory_available_bytes", base, snapshot.Host.System.MemoryAvailableBytes)
+
+	writePrometheusFamily(&out, "dnsnetscapeatlas_host_hardware_info", "CPU model and detected virtualization or container placement.", "gauge")
+	hardwareLabels := cloneLabels(base)
+	hardwareLabels["container"] = snapshot.Host.Extended.ContainerHint
+	hardwareLabels["cpu_model"] = snapshot.Host.Extended.CPUModel
+	hardwareLabels["virtualization"] = snapshot.Host.Extended.VirtualizationHint
+	writePrometheusSample(&out, "dnsnetscapeatlas_host_hardware_info", hardwareLabels, 1)
+	writePrometheusFamily(&out, "dnsnetscapeatlas_host_logical_cpus", "Logical processors visible to the agent.", "gauge")
+	writePrometheusSample(&out, "dnsnetscapeatlas_host_logical_cpus", base, int64(snapshot.Host.Extended.LogicalCPUs))
+	writePrometheusFamily(&out, "dnsnetscapeatlas_host_uptime_seconds", "Host uptime reported by the operating system.", "gauge")
+	writePrometheusFloatSample(&out, "dnsnetscapeatlas_host_uptime_seconds", base, snapshot.Host.Extended.UptimeSeconds)
+	writePrometheusFamily(&out, "dnsnetscapeatlas_host_load_1", "One-minute host load average when supported.", "gauge")
+	writePrometheusFamily(&out, "dnsnetscapeatlas_host_load_5", "Five-minute host load average when supported.", "gauge")
+	writePrometheusFamily(&out, "dnsnetscapeatlas_host_load_15", "Fifteen-minute host load average when supported.", "gauge")
+	if snapshot.Host.Extended.Load1 != nil {
+		writePrometheusFloatSample(&out, "dnsnetscapeatlas_host_load_1", base, *snapshot.Host.Extended.Load1)
+	}
+	if snapshot.Host.Extended.Load5 != nil {
+		writePrometheusFloatSample(&out, "dnsnetscapeatlas_host_load_5", base, *snapshot.Host.Extended.Load5)
+	}
+	if snapshot.Host.Extended.Load15 != nil {
+		writePrometheusFloatSample(&out, "dnsnetscapeatlas_host_load_15", base, *snapshot.Host.Extended.Load15)
+	}
+	writePrometheusFamily(&out, "dnsnetscapeatlas_network_interface_link_info", "Operating-system link state for a host interface.", "gauge")
+	writePrometheusFamily(&out, "dnsnetscapeatlas_network_interface_speed_bits_per_second", "Negotiated interface link speed when exposed by the operating system.", "gauge")
+	for _, link := range snapshot.Host.Extended.Interfaces {
+		labels := cloneLabels(base)
+		labels["interface"] = link.Interface
+		labels["link_state"] = link.LinkState
+		writePrometheusSample(&out, "dnsnetscapeatlas_network_interface_link_info", labels, 1)
+		writePrometheusSample(&out, "dnsnetscapeatlas_network_interface_speed_bits_per_second", labels, link.SpeedBPS)
+	}
 
 	writePrometheusFamily(&out, "dnsnetscapeatlas_host_disk_total_bytes", "Total bytes on a mounted disk volume.", "gauge")
 	writePrometheusFamily(&out, "dnsnetscapeatlas_host_disk_available_bytes", "Available bytes on a mounted disk volume.", "gauge")
@@ -3066,7 +3310,7 @@ func prometheusMetrics(snapshot Snapshot) string {
 	writePrometheusFamily(&out, "dnsnetscapeatlas_flow_peak_receive_bits_per_second", "Peak daily target-to-source traffic rate for a unique flow.", "gauge")
 	writePrometheusFamily(&out, "dnsnetscapeatlas_flow_observations_today", "Number of observations for a unique flow during the current UTC day.", "gauge")
 	for _, flow := range snapshot.Flows {
-		labels := flowMetricLabels(host, flow)
+		labels := flowMetricLabels(hostID, hostName, flow)
 		writePrometheusSample(&out, "dnsnetscapeatlas_flow_info", labels, 1)
 		writePrometheusSample(&out, "dnsnetscapeatlas_flow_active_connections", labels, int64(flow.ActiveConnections))
 		writePrometheusSample(&out, "dnsnetscapeatlas_flow_transmit_bits_per_second", labels, flow.TxBPS)
@@ -3084,20 +3328,349 @@ func prometheusMetrics(snapshot Snapshot) string {
 	writePrometheusFamily(&out, "dnsnetscapeatlas_inferred_path_observations_today", "Number of observations for an inferred path during the current UTC day.", "gauge")
 	writePrometheusFamily(&out, "dnsnetscapeatlas_inferred_path_last_seen_timestamp_seconds", "Unix time when an inferred path was last observed.", "gauge")
 	for _, path := range snapshot.InferredPaths {
-		labels := inferredPathMetricLabels(host, path)
+		labels := inferredPathMetricLabels(hostID, hostName, path)
 		writePrometheusSample(&out, "dnsnetscapeatlas_inferred_path_info", labels, 1)
 		writePrometheusSample(&out, "dnsnetscapeatlas_inferred_path_active_connections", labels, int64(path.ActiveConnections))
 		writePrometheusSample(&out, "dnsnetscapeatlas_inferred_path_transmit_bits_per_second", labels, path.TxBPS)
 		writePrometheusSample(&out, "dnsnetscapeatlas_inferred_path_observations_today", labels, path.Observations)
 		writePrometheusSample(&out, "dnsnetscapeatlas_inferred_path_last_seen_timestamp_seconds", labels, path.LastSeen.Unix())
 	}
+	writeDiscoveryPrometheusMetrics(&out, snapshot, base)
 	return out.String()
 }
 
-func flowMetricLabels(observer string, flow FlowRecord) map[string]string {
+func writeDiscoveryPrometheusMetrics(out *strings.Builder, snapshot Snapshot, base map[string]string) {
+	discovery := snapshot.Discovery
+	discoveryBase := cloneLabels(base)
+	discoveryBase["observer"] = fallback(snapshot.Host.ID, snapshot.Host.Name)
+	discoveryBase["vantage"] = fallback(discovery.Vantage, "local")
+
+	writePrometheusFamily(out, "dnsnetscapeatlas_discovery_enabled", "Whether read-only DNS, site, vhost, and TCP discovery is enabled.", "gauge")
+	if discovery.Enabled {
+		writePrometheusSample(out, "dnsnetscapeatlas_discovery_enabled", discoveryBase, 1)
+	} else {
+		writePrometheusSample(out, "dnsnetscapeatlas_discovery_enabled", discoveryBase, 0)
+		return
+	}
+	writePrometheusFamily(out, "dnsnetscapeatlas_discovery_timestamp_seconds", "Unix time of the most recent application discovery pass.", "gauge")
+	if !discovery.ObservedAt.IsZero() {
+		writePrometheusSample(out, "dnsnetscapeatlas_discovery_timestamp_seconds", discoveryBase, discovery.ObservedAt.Unix())
+	}
+
+	writePrometheusFamily(out, "dnsnetscapeatlas_discovery_jobs_scheduled", "Number of bounded read-only discovery jobs scheduled in the most recent pass.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_discovery_job_limit", "Configured maximum number of discovery jobs for one pass.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_discovery_job_limit_reached", "Whether DNS, site, or TCP discovery candidates were truncated by the configured job limit.", "gauge")
+	for _, job := range discovery.Jobs {
+		if job.Kind != "dns" && job.Kind != "site" && job.Kind != "tcp" {
+			continue
+		}
+		labels := cloneLabels(discoveryBase)
+		delete(labels, "host_name")
+		labels["kind"] = job.Kind
+		writePrometheusSample(out, "dnsnetscapeatlas_discovery_jobs_scheduled", labels, int64(job.Scheduled))
+		writePrometheusSample(out, "dnsnetscapeatlas_discovery_job_limit", labels, int64(job.Limit))
+		writePrometheusSample(out, "dnsnetscapeatlas_discovery_job_limit_reached", labels, boolMetricValue(job.LimitReached))
+	}
+
+	catalogIdentityLabels := cloneLabels(discoveryBase)
+	delete(catalogIdentityLabels, "host_name")
+	catalogInfoLabels := cloneLabels(catalogIdentityLabels)
+	catalogInfoLabels["host_name"] = discoveryBase["host_name"]
+	catalogInfoLabels["error_class"] = discoveryMetricErrorClass(discovery.TargetCatalog.Error)
+	writePrometheusFamily(out, "dnsnetscapeatlas_target_catalog_info", "Read-only Prometheus target-catalog status with a bounded error class.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_target_catalog_enabled", "Whether automatic target-catalog collection is enabled for this vantage.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_target_catalog_up", "Whether the most recent target-catalog request returned a valid Prometheus vector.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_target_catalog_targets", "Number of deduplicated targets accepted from the most recent target-catalog response.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_target_catalog_limit_reached", "Whether the configured target-catalog target limit truncated the most recent response.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_target_catalog_timestamp_seconds", "Unix time of the most recent target-catalog attempt.", "gauge")
+	writePrometheusSample(out, "dnsnetscapeatlas_target_catalog_info", catalogInfoLabels, 1)
+	writePrometheusSample(out, "dnsnetscapeatlas_target_catalog_enabled", catalogIdentityLabels, boolMetricValue(discovery.TargetCatalog.Enabled))
+	writePrometheusSample(out, "dnsnetscapeatlas_target_catalog_up", catalogIdentityLabels, boolMetricValue(discovery.TargetCatalog.Up))
+	writePrometheusSample(out, "dnsnetscapeatlas_target_catalog_targets", catalogIdentityLabels, int64(discovery.TargetCatalog.Targets))
+	writePrometheusSample(out, "dnsnetscapeatlas_target_catalog_limit_reached", catalogIdentityLabels, boolMetricValue(discovery.TargetCatalog.LimitReached))
+	if !discovery.TargetCatalog.ObservedAt.IsZero() {
+		writePrometheusSample(out, "dnsnetscapeatlas_target_catalog_timestamp_seconds", catalogIdentityLabels, discovery.TargetCatalog.ObservedAt.Unix())
+	}
+
+	writePrometheusFamily(out, "dnsnetscapeatlas_dns_answer_info", "Resolver-specific A, AAAA, and CNAME answers observed without consulting the local hosts file.", "gauge")
+	for _, observation := range discovery.DNS {
+		labels := cloneLabels(discoveryBase)
+		labels["domain"] = observation.Name
+		labels["resolver"] = observation.Resolver
+		labels["resolver_address"] = observation.ResolverAddress
+		labels["error_class"] = discoveryMetricErrorClass(observation.Error)
+		wroteAnswer := false
+		for _, ip := range observation.A {
+			answerLabels := cloneLabels(labels)
+			answerLabels["answer"] = ip
+			answerLabels["cname"] = observation.CNAME
+			answerLabels["record_type"] = "A"
+			answerLabels["resolved_ip"] = ip
+			writePrometheusSample(out, "dnsnetscapeatlas_dns_answer_info", answerLabels, 1)
+			wroteAnswer = true
+		}
+		for _, ip := range observation.AAAA {
+			answerLabels := cloneLabels(labels)
+			answerLabels["answer"] = ip
+			answerLabels["cname"] = observation.CNAME
+			answerLabels["record_type"] = "AAAA"
+			answerLabels["resolved_ip"] = ip
+			writePrometheusSample(out, "dnsnetscapeatlas_dns_answer_info", answerLabels, 1)
+			wroteAnswer = true
+		}
+		if observation.CNAME != "" {
+			answerLabels := cloneLabels(labels)
+			answerLabels["answer"] = observation.CNAME
+			answerLabels["cname"] = observation.CNAME
+			answerLabels["record_type"] = "CNAME"
+			answerLabels["resolved_ip"] = ""
+			writePrometheusSample(out, "dnsnetscapeatlas_dns_answer_info", answerLabels, 1)
+			wroteAnswer = true
+		}
+		if !wroteAnswer {
+			labels["answer"] = ""
+			labels["cname"] = observation.CNAME
+			labels["record_type"] = ""
+			labels["resolved_ip"] = ""
+			writePrometheusSample(out, "dnsnetscapeatlas_dns_answer_info", labels, 0)
+		}
+	}
+
+	writePrometheusFamily(out, "dnsnetscapeatlas_site_probe_info", "Read-only site probe metadata for a specific DNS answer and vantage point.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_site_probe_reachable", "Whether the configured site endpoint returned an HTTP response, including a response whose redirect was blocked by policy.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_site_probe_success", "Whether the configured site probe completed without a transport, body-read, or redirect-policy error.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_site_http_status_code", "HTTP status returned by a configured site endpoint.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_site_duration_milliseconds", "End-to-end duration of a configured site probe.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_site_body_bytes", "Number of response body bytes retained by the bounded site probe.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_site_body_truncated", "Whether the response body exceeded the configured byte limit.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_site_content_changed", "Whether the retained response body changed since the previous observation of the same endpoint.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_site_content_changes_total", "Number of retained response body changes observed for the same endpoint while it remains in agent state.", "counter")
+	writePrometheusFamily(out, "dnsnetscapeatlas_site_content_changed_timestamp_seconds", "Unix time of the most recent retained response body change.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_site_tls_valid", "Whether the observed TLS certificate verified for the requested SNI name.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_site_tls_not_after_timestamp_seconds", "Unix expiration time of the observed leaf TLS certificate.", "gauge")
+	for _, site := range discovery.Sites {
+		identityLabels := discoverySiteIdentityMetricLabels(discoveryBase, site)
+		infoLabels := discoverySiteMetricLabels(discoveryBase, site)
+		writePrometheusSample(out, "dnsnetscapeatlas_site_probe_info", infoLabels, 1)
+		if site.Reachable {
+			writePrometheusSample(out, "dnsnetscapeatlas_site_probe_reachable", identityLabels, 1)
+		} else {
+			writePrometheusSample(out, "dnsnetscapeatlas_site_probe_reachable", identityLabels, 0)
+		}
+		if site.Reachable && strings.TrimSpace(site.Error) == "" {
+			writePrometheusSample(out, "dnsnetscapeatlas_site_probe_success", identityLabels, 1)
+		} else {
+			writePrometheusSample(out, "dnsnetscapeatlas_site_probe_success", identityLabels, 0)
+		}
+		writePrometheusSample(out, "dnsnetscapeatlas_site_http_status_code", identityLabels, int64(site.StatusCode))
+		writePrometheusSample(out, "dnsnetscapeatlas_site_duration_milliseconds", identityLabels, site.LatencyMillis)
+		writePrometheusSample(out, "dnsnetscapeatlas_site_body_bytes", identityLabels, int64(site.BodyBytes))
+		if site.BodyTruncated {
+			writePrometheusSample(out, "dnsnetscapeatlas_site_body_truncated", identityLabels, 1)
+		} else {
+			writePrometheusSample(out, "dnsnetscapeatlas_site_body_truncated", identityLabels, 0)
+		}
+		if site.ContentChanged {
+			writePrometheusSample(out, "dnsnetscapeatlas_site_content_changed", identityLabels, 1)
+		} else {
+			writePrometheusSample(out, "dnsnetscapeatlas_site_content_changed", identityLabels, 0)
+		}
+		writePrometheusSample(out, "dnsnetscapeatlas_site_content_changes_total", identityLabels, int64(site.ContentChanges))
+		if !site.ContentChangedAt.IsZero() {
+			writePrometheusSample(out, "dnsnetscapeatlas_site_content_changed_timestamp_seconds", identityLabels, site.ContentChangedAt.Unix())
+		}
+		if site.TLS != nil {
+			if site.TLS.Verified {
+				writePrometheusSample(out, "dnsnetscapeatlas_site_tls_valid", identityLabels, 1)
+			} else {
+				writePrometheusSample(out, "dnsnetscapeatlas_site_tls_valid", identityLabels, 0)
+			}
+			if !site.TLS.NotAfter.IsZero() {
+				writePrometheusSample(out, "dnsnetscapeatlas_site_tls_not_after_timestamp_seconds", identityLabels, site.TLS.NotAfter.Unix())
+			}
+		}
+	}
+
+	writePrometheusFamily(out, "dnsnetscapeatlas_vhost_info", "Local Apache or Nginx virtual-host bindings and their backends.", "gauge")
+	for _, vhost := range discovery.VHosts {
+		names := append([]string(nil), vhost.Names...)
+		if len(names) == 0 {
+			names = []string{""}
+		}
+		backends := append([]string(nil), vhost.Upstreams...)
+		if len(backends) == 0 {
+			backends = []string{""}
+		}
+		listens := append([]string(nil), vhost.Listen...)
+		if len(listens) == 0 {
+			listens = []string{""}
+		}
+		for _, domain := range names {
+			for _, backend := range backends {
+				for _, listen := range listens {
+					labels := cloneLabels(discoveryBase)
+					labels["backend"] = backend
+					labels["document_root"] = vhost.DocumentRoot
+					labels["domain"] = domain
+					labels["listen"] = listen
+					labels["server"] = vhost.Server
+					labels["source"] = vhost.ConfigPath
+					labels["tls"] = strconv.FormatBool(discoveryVHostPortTLS(vhost, discoveryListenPort(listen)))
+					writePrometheusSample(out, "dnsnetscapeatlas_vhost_info", labels, 1)
+				}
+			}
+		}
+	}
+
+	writePrometheusFamily(out, "dnsnetscapeatlas_tcp_probe_success", "Reachability of an explicitly configured TCP endpoint from one vantage point.", "gauge")
+	writePrometheusFamily(out, "dnsnetscapeatlas_tcp_probe_duration_milliseconds", "Connection duration for an explicitly configured TCP endpoint.", "gauge")
+	for _, probe := range discovery.TCPProbes {
+		labels := cloneLabels(discoveryBase)
+		labels["domain"] = probe.Host
+		labels["error_class"] = discoveryMetricErrorClass(probe.Error)
+		labels["resolver"] = probe.Resolver
+		labels["resolver_address"] = probe.ResolverAddress
+		labels["target_address"] = probe.ResolvedIP
+		labels["target_name"] = probe.Target
+		labels["target_port"] = strconv.Itoa(probe.Port)
+		if probe.Reachable {
+			writePrometheusSample(out, "dnsnetscapeatlas_tcp_probe_success", labels, 1)
+		} else {
+			writePrometheusSample(out, "dnsnetscapeatlas_tcp_probe_success", labels, 0)
+		}
+		writePrometheusSample(out, "dnsnetscapeatlas_tcp_probe_duration_milliseconds", labels, probe.LatencyMillis)
+	}
+
+	writePrometheusFamily(out, "dnsnetscapeatlas_application_service_info", "Non-system application listeners correlated with local vhosts and service units.", "gauge")
+	for _, application := range discovery.Applications {
+		vhosts := append([]string(nil), application.VHosts...)
+		if len(vhosts) == 0 {
+			vhosts = []string{""}
+		}
+		for _, vhost := range vhosts {
+			labels := cloneLabels(discoveryBase)
+			serviceName := application.SystemdUnit
+			if serviceName == "" {
+				serviceName = application.ProcessName
+			}
+			if serviceName == "" {
+				serviceName = fmt.Sprintf("%s:%d", application.Protocol, application.Port)
+			}
+			labels["address"] = application.BindIP
+			labels["bind_ip"] = application.BindIP
+			labels["name"] = serviceName
+			labels["port"] = strconv.Itoa(application.Port)
+			labels["process"] = application.ProcessName
+			labels["protocol"] = application.Protocol
+			labels["service"] = serviceName
+			labels["service_name"] = serviceName
+			labels["source"] = "local_listener"
+			labels["technology"] = application.ProcessName
+			labels["unit"] = application.SystemdUnit
+			labels["vhost"] = vhost
+			writePrometheusSample(out, "dnsnetscapeatlas_application_service_info", labels, 1)
+		}
+	}
+}
+
+func discoverySiteMetricLabels(base map[string]string, site SiteObservation) map[string]string {
+	labels := discoverySiteIdentityMetricLabels(base, site)
+	labels["host_name"] = base["host_name"]
+	labels["content_type"] = site.Headers["Content-Type"]
+	labels["error_class"] = discoveryMetricErrorClass(site.Error)
+	labels["server"] = site.Headers["Server"]
+	labels["target_source"] = site.TargetSource
+	labels["technologies"] = strings.Join(site.Technologies, ",")
+	if site.TLS != nil {
+		labels["tls_issuer"] = site.TLS.Issuer
+		labels["tls_subject"] = site.TLS.Subject
+		labels["tls_version"] = site.TLS.Version
+	} else {
+		labels["tls_issuer"] = ""
+		labels["tls_subject"] = ""
+		labels["tls_version"] = ""
+	}
+	return labels
+}
+
+func discoverySiteIdentityMetricLabels(base map[string]string, site SiteObservation) map[string]string {
+	labels := cloneLabels(base)
+	delete(labels, "host_name")
+	parsed, _ := url.Parse(site.URL)
+	scheme := ""
+	portText := ""
+	pathText := ""
+	if parsed != nil {
+		scheme = strings.ToLower(parsed.Scheme)
+		portText = parsed.Port()
+		pathText = parsed.EscapedPath()
+	}
+	if portText == "" {
+		switch scheme {
+		case "http":
+			portText = "80"
+		case "https":
+			portText = "443"
+		}
+	}
+	labels["domain"] = site.Host
+	labels["path"] = pathText
+	labels["port"] = portText
+	labels["resolved_ip"] = site.ResolvedIP
+	labels["resolver"] = site.Resolver
+	labels["resolver_address"] = site.ResolverAddress
+	labels["scheme"] = scheme
+	labels["site"] = site.Target
+	labels["url"] = site.URL
+	return labels
+}
+
+func discoveryMetricErrorClass(message string) string {
+	message = strings.ToLower(strings.TrimSpace(message))
+	switch {
+	case message == "":
+		return ""
+	case strings.Contains(message, "redirect"):
+		return "redirect_blocked"
+	case strings.Contains(message, "limit reached"), strings.Contains(message, "safety limit"):
+		return "limit_reached"
+	case strings.Contains(message, "http 401"), strings.Contains(message, "http 403"),
+		strings.Contains(message, "unauthorized"), strings.Contains(message, "forbidden"),
+		strings.Contains(message, "authentication"):
+		return "authentication"
+	case strings.Contains(message, "timeout"), strings.Contains(message, "deadline exceeded"):
+		return "timeout"
+	case strings.Contains(message, "connection refused"):
+		return "connection_refused"
+	case strings.Contains(message, "no such host"), strings.Contains(message, "nxdomain"),
+		strings.Contains(message, "name error"), strings.Contains(message, "dns response code 3"):
+		return "dns_not_found"
+	case strings.Contains(message, "certificate"), strings.Contains(message, "x509"), strings.Contains(message, "tls"):
+		return "tls_error"
+	case strings.Contains(message, "blocked"), strings.Contains(message, "unconfigured"):
+		return "policy_blocked"
+	case strings.Contains(message, "invalid"), strings.Contains(message, "empty"):
+		return "invalid_target"
+	case strings.Contains(message, "network is unreachable"), strings.Contains(message, "no route"):
+		return "unreachable"
+	default:
+		return "other"
+	}
+}
+
+func boolMetricValue(value bool) int64 {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+func flowMetricLabels(observerID, observerName string, flow FlowRecord) map[string]string {
 	return map[string]string{
-		"observer":              observer,
+		"observer":              observerID,
+		"observer_name":         observerName,
 		"protocol":              flow.Protocol,
+		"source_id":             flow.SourceID,
 		"source_host":           fallback(flow.SourceName, flow.SourceID),
 		"source_ip":             flow.SourceIP,
 		"source_company_public": strconv.FormatBool(flow.SourceCompanyPublic),
@@ -3105,6 +3678,7 @@ func flowMetricLabels(observer string, flow FlowRecord) map[string]string {
 		"source_process":        flow.SourceProcess,
 		"source_subnet":         flow.SourceSubnet,
 		"source_zone":           flow.SourceZone,
+		"target_id":             flow.TargetID,
 		"target_host":           fallback(flow.TargetName, flow.TargetID),
 		"target_ip":             flow.TargetIP,
 		"target_company_public": strconv.FormatBool(flow.TargetCompanyPublic),
@@ -3121,24 +3695,28 @@ func flowMetricLabels(observer string, flow FlowRecord) map[string]string {
 	}
 }
 
-func inferredPathMetricLabels(observer string, path InferredPathRecord) map[string]string {
+func inferredPathMetricLabels(observerID, observerName string, path InferredPathRecord) map[string]string {
 	return map[string]string{
 		"confidence":       path.MatchConfidence,
 		"egress_port":      strconv.Itoa(path.EgressPort),
 		"egress_protocol":  path.EgressProtocol,
 		"ingress_port":     strconv.Itoa(path.IngressPort),
 		"ingress_protocol": path.IngressProtocol,
-		"observer":         observer,
+		"observer":         observerID,
+		"observer_name":    observerName,
 		"path_id":          path.PathID,
 		"process":          path.ProcessName,
+		"source_id":        path.SourceID,
 		"source_host":      fallback(path.SourceName, path.SourceID),
 		"source_ip":        path.SourceIP,
 		"source_subnet":    path.SourceSubnet,
 		"source_zone":      path.SourceZone,
+		"target_id":        path.TargetID,
 		"target_host":      fallback(path.TargetName, path.TargetID),
 		"target_ip":        path.TargetIP,
 		"target_subnet":    path.TargetSubnet,
 		"target_zone":      path.TargetZone,
+		"via_id":           path.ViaID,
 		"via_egress_ip":    path.ViaEgressIP,
 		"via_host":         fallback(path.ViaName, path.ViaID),
 		"via_ingress_ip":   path.ViaIngressIP,
@@ -3153,6 +3731,14 @@ func writePrometheusFamily(out *strings.Builder, name, help, metricType string) 
 }
 
 func writePrometheusSample(out *strings.Builder, name string, labels map[string]string, value int64) {
+	writePrometheusValue(out, name, labels, strconv.FormatInt(value, 10))
+}
+
+func writePrometheusFloatSample(out *strings.Builder, name string, labels map[string]string, value float64) {
+	writePrometheusValue(out, name, labels, strconv.FormatFloat(value, 'f', -1, 64))
+}
+
+func writePrometheusValue(out *strings.Builder, name string, labels map[string]string, value string) {
 	keys := make([]string, 0, len(labels))
 	for key := range labels {
 		keys = append(keys, key)
@@ -3169,7 +3755,7 @@ func writePrometheusSample(out *strings.Builder, name string, labels map[string]
 		}
 		out.WriteByte('}')
 	}
-	fmt.Fprintf(out, " %d\n", value)
+	fmt.Fprintf(out, " %s\n", value)
 }
 
 func escapePrometheusLabel(value string) string {
@@ -3193,7 +3779,8 @@ func writeJSON(w io.Writer, value any) error {
 }
 
 func atomicWriteJSON(path string, value any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil && filepath.Dir(path) != "." {
+	directory := filepath.Dir(path)
+	if err := os.MkdirAll(directory, 0o755); err != nil && directory != "." {
 		return err
 	}
 	data, err := json.MarshalIndent(value, "", "  ")
@@ -3201,11 +3788,28 @@ func atomicWriteJSON(path string, value any) error {
 		return err
 	}
 	data = append(data, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tempFile, err := os.CreateTemp(directory, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tempPath := tempFile.Name()
+	defer os.Remove(tempPath)
+	if err := tempFile.Chmod(0o600); err != nil {
+		_ = tempFile.Close()
+		return err
+	}
+	if _, err := tempFile.Write(data); err != nil {
+		_ = tempFile.Close()
+		return err
+	}
+	if err := tempFile.Sync(); err != nil {
+		_ = tempFile.Close()
+		return err
+	}
+	if err := tempFile.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempPath, path)
 }
 
 func uniqueStrings(values []string) []string {

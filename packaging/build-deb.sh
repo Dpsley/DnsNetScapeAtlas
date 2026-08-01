@@ -46,10 +46,10 @@ Architecture: $arch
 Maintainer: $maintainer
 Depends: ca-certificates, iproute2
 Installed-Size: $(du -sk "$root" | cut -f1)
-Description: lightweight network inventory and Prometheus metrics agent
- Collects listeners, processes, and company network flows with ss, keeps
- daily state in local JSON, and pushes Prometheus text metrics through the
- configured web logger.
+Description: read-only infrastructure discovery and Prometheus agent
+ Inventories hosts, listeners, routes, DNS views, websites, TLS, virtual
+ hosts, explicit TCP endpoints, and company network flows, then exports
+ bounded Prometheus metrics for Grafana.
 EOF
 
   cat > "$root/DEBIAN/conffiles" <<'EOF'

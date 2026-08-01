@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -190,15 +191,44 @@ func TestLoadConfigUsesSystemHostname(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.HostID != want || cfg.HostName != want {
-		t.Fatalf("auto hostname = id %q name %q; want %q", cfg.HostID, cfg.HostName, want)
+	interfaces, _ := collectNetworkInterfaces(nil, nil)
+	routes, _ := collectRoutes()
+	wantID := automaticHostID(want, interfaces, routes)
+	if cfg.HostID != wantID || cfg.HostName != want {
+		t.Fatalf("auto hostname = id %q name %q; want id %q name %q", cfg.HostID, cfg.HostName, wantID, want)
 	}
-	if cfg.ReverseDNS.Enabled == nil || !*cfg.ReverseDNS.Enabled || cfg.ReverseDNS.TimeoutMilliseconds != defaultReverseDNSTimeoutMilliseconds {
+	if cfg.ReverseDNS.Enabled == nil || *cfg.ReverseDNS.Enabled || cfg.ReverseDNS.TimeoutMilliseconds != defaultReverseDNSTimeoutMilliseconds {
 		t.Fatalf("unexpected reverse DNS defaults: %#v", cfg.ReverseDNS)
 	}
 	if cfg.MetricsIntervalSec != minAutomaticMetricsIntervalSeconds ||
 		cfg.MetricsJitterMinutes != defaultMetricsJitterMinutes {
 		t.Fatalf("unsafe automatic metrics defaults: %#v", cfg.Config)
+	}
+}
+
+func TestLoadConfigDoesNotRewriteConfiguration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	cfg := Config{
+		HostID:                   "read-only-agent",
+		AutoDiscoverLocalSubnets: boolPointer(true),
+		FlowFilter:               FlowFilterConfig{Mode: "all"},
+	}
+	if err := atomicWriteJSON(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(path); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatal("loadConfig modified the agent configuration")
 	}
 }
 
@@ -512,6 +542,8 @@ func TestHostnameCachePersistsInAgentState(t *testing.T) {
 		HostnameCache: map[string]HostnameCacheEntry{
 			"10.42.1.61": {Name: "metrics.example.test", CheckedAt: checkedAt},
 		},
+		ExtendedSystem:              ExtendedSystemSnapshot{CPUModel: "Example CPU", LogicalCPUs: 8},
+		LastExtendedSystemAt:        checkedAt,
 		LastAutomaticMetricsAttempt: checkedAt.Add(time.Hour),
 		NextAutomaticMetricsAttempt: checkedAt.Add(2 * time.Hour),
 	}
@@ -529,6 +561,33 @@ func TestHostnameCachePersistsInAgentState(t *testing.T) {
 	if !loaded.LastAutomaticMetricsAttempt.Equal(state.LastAutomaticMetricsAttempt) ||
 		!loaded.NextAutomaticMetricsAttempt.Equal(state.NextAutomaticMetricsAttempt) {
 		t.Fatalf("automatic metrics schedule was not persisted: %#v", loaded)
+	}
+	if loaded.ExtendedSystem.CPUModel != "Example CPU" ||
+		!loaded.LastExtendedSystemAt.Equal(state.LastExtendedSystemAt) {
+		t.Fatalf("extended system cache was not persisted: %#v", loaded)
+	}
+}
+
+func TestAgentStateLockPreventsConcurrentWriters(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "atlas-agent-state.json")
+	first, err := acquireAgentStateLock(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second, secondErr := acquireAgentStateLock(statePath); secondErr == nil {
+		_ = second.Close()
+		_ = first.Close()
+		t.Fatal("second writer acquired the same agent state")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	third, err := acquireAgentStateLock(statePath)
+	if err != nil {
+		t.Fatalf("state lock was not released: %v", err)
+	}
+	if err := third.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -550,18 +609,18 @@ func TestSampleConfigTargetsMetricsGateway(t *testing.T) {
 	}
 }
 
-func TestAutomaticMetricsScheduleUsesStableMinuteAndHourlyMinimum(t *testing.T) {
+func TestAutomaticMetricsScheduleUsesStableMinuteAndMinuteMinimum(t *testing.T) {
 	cfg := CompiledConfig{Config: Config{
 		HostID: "agent-42", MetricsIntervalSec: 30, MetricsJitterMinutes: 60,
 	}}
 	now := time.Date(2026, 7, 27, 12, 17, 30, 0, time.UTC)
 	first := initialAutomaticMetricsPush(now, cfg)
 	again := initialAutomaticMetricsPush(now, cfg)
-	if !first.Equal(again) || !first.After(now) || first.Second() != 0 {
+	if !first.Equal(again) || !first.After(now) {
 		t.Fatalf("unstable initial metrics slot: %s and %s", first, again)
 	}
-	if first.Sub(now) > time.Hour {
-		t.Fatalf("initial metrics slot %s is outside the next hourly window", first)
+	if first.Sub(now) > time.Minute {
+		t.Fatalf("initial metrics slot %s is outside the next one-minute window", first)
 	}
 
 	state := AgentState{NextAutomaticMetricsAttempt: first}
@@ -574,11 +633,118 @@ func TestAutomaticMetricsScheduleUsesStableMinuteAndHourlyMinimum(t *testing.T) 
 	state.LastAutomaticMetricsAttempt = first
 	state.NextAutomaticMetricsAttempt = first.Add(30 * time.Second)
 	if automaticMetricsPushDue(first.Add(30*time.Second), state, cfg) {
-		t.Fatal("automatic metrics were allowed more often than hourly")
+		t.Fatal("automatic metrics were allowed more often than once per minute")
 	}
-	state.NextAutomaticMetricsAttempt = first.Add(time.Hour)
-	if !automaticMetricsPushDue(first.Add(time.Hour), state, cfg) {
-		t.Fatal("automatic metrics were not allowed after one hour")
+	state.NextAutomaticMetricsAttempt = first.Add(time.Minute)
+	if !automaticMetricsPushDue(first.Add(time.Minute), state, cfg) {
+		t.Fatal("automatic metrics were not allowed after one minute")
+	}
+}
+
+func TestAutomaticHostIDUsesDefaultRouteInterface(t *testing.T) {
+	interfaces := []NetworkInterfaceSnapshot{
+		{Name: "docker0", Addresses: []InterfaceAddress{{IP: "172.17.0.1"}}},
+		{Name: "eth0", Addresses: []InterfaceAddress{{IP: "10.42.1.61"}}},
+	}
+	_, defaultRoute, err := net.ParseCIDR("0.0.0.0/0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := automaticHostID("repeated-name", interfaces, []RouteInfo{{
+		Destination: defaultRoute, Gateway: "10.42.1.1", Interface: "eth0", Metric: 100,
+	}})
+	if got != "repeated-name@10.42.1.61" {
+		t.Fatalf("automatic host id = %q, want repeated-name@10.42.1.61", got)
+	}
+}
+
+func TestAutomaticHostIDUsesLowestMetricDefaultRoute(t *testing.T) {
+	interfaces := []NetworkInterfaceSnapshot{
+		{Name: "eth-a", Addresses: []InterfaceAddress{{IP: "10.42.1.10"}}},
+		{Name: "eth-z", Addresses: []InterfaceAddress{{IP: "10.42.1.20"}}},
+	}
+	_, defaultRoute, err := net.ParseCIDR("0.0.0.0/0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := automaticHostID("multi-homed", interfaces, []RouteInfo{
+		{Destination: defaultRoute, Gateway: "10.42.1.1", Interface: "eth-a", Metric: 500},
+		{Destination: defaultRoute, Gateway: "10.42.1.1", Interface: "eth-z", Metric: 10},
+	})
+	if got != "multi-homed@10.42.1.20" {
+		t.Fatalf("automatic host id = %q; lower-metric default route was ignored", got)
+	}
+}
+
+func TestDiscoveryCollectionScheduleUsesIndependentInterval(t *testing.T) {
+	now := time.Date(2026, 7, 30, 12, 0, 0, 0, time.UTC)
+	cfg := DiscoveryConfig{Enabled: true, IntervalSeconds: 300, Vantage: "corp-pc"}
+	state := AgentState{
+		LastDiscoveryAt:            now,
+		DiscoveryConfigFingerprint: discoveryConfigFingerprint(cfg),
+		Discovery: DiscoverySnapshot{
+			Enabled: true, Vantage: "corp-pc", ObservedAt: now,
+		},
+	}
+	if discoveryCollectionDue(cfg, &state, now.Add(299*time.Second), false) {
+		t.Fatal("discovery became due before its own interval")
+	}
+	if !discoveryCollectionDue(cfg, &state, now.Add(300*time.Second), false) {
+		t.Fatal("discovery was not due at its own interval")
+	}
+	if !discoveryCollectionDue(cfg, &state, now.Add(time.Second), true) {
+		t.Fatal("forced manual collection did not refresh discovery")
+	}
+	cfg.Vantage = "external"
+	if !discoveryCollectionDue(cfg, &state, now.Add(time.Second), false) {
+		t.Fatal("vantage change did not invalidate cached discovery")
+	}
+	cfg.Vantage = "corp-pc"
+	cfg.DNSNames = []string{"new-service.example.test"}
+	if !discoveryCollectionDue(cfg, &state, now.Add(time.Second), false) {
+		t.Fatal("target configuration change did not invalidate cached discovery")
+	}
+}
+
+func TestDisabledDiscoveryInvalidatesCachedSnapshotForReenable(t *testing.T) {
+	now := time.Date(2026, 7, 30, 12, 0, 0, 0, time.UTC)
+	enabled := DiscoveryConfig{Enabled: true, IntervalSeconds: 300, Vantage: "corp-pc"}
+	state := AgentState{
+		LastDiscoveryAt:            now,
+		DiscoveryConfigFingerprint: discoveryConfigFingerprint(enabled),
+		Discovery: DiscoverySnapshot{
+			Enabled: true, Vantage: "corp-pc", ObservedAt: now,
+		},
+		DiscoverySiteContent: map[string]DiscoverySiteContentState{
+			"stable-endpoint": {BodySHA256: "baseline", LastSuccessfulAt: now},
+		},
+	}
+	disabled := enabled
+	disabled.Enabled = false
+	snapshot := disableDiscoveryState(disabled, &state, now.Add(time.Minute))
+	if snapshot.Enabled || state.Discovery.Enabled || !state.LastDiscoveryAt.IsZero() ||
+		state.DiscoveryConfigFingerprint != discoveryConfigFingerprint(disabled) {
+		t.Fatalf("disabled discovery state was not invalidated: %#v", state)
+	}
+	if state.DiscoverySiteContent["stable-endpoint"].BodySHA256 != "baseline" {
+		t.Fatal("disabling discovery erased the bounded successful content baseline")
+	}
+	if !discoveryCollectionDue(enabled, &state, now.Add(2*time.Minute), false) {
+		t.Fatal("re-enabling discovery reused the stale pre-disable snapshot")
+	}
+}
+
+func TestExtendedSystemCollectionIsCached(t *testing.T) {
+	now := time.Date(2026, 7, 30, 12, 0, 0, 0, time.UTC)
+	state := AgentState{LastExtendedSystemAt: now}
+	if extendedSystemCollectionDue(&state, now.Add(299*time.Second), false) {
+		t.Fatal("extended system inventory became due before five minutes")
+	}
+	if !extendedSystemCollectionDue(&state, now.Add(300*time.Second), false) {
+		t.Fatal("extended system inventory was not due after five minutes")
+	}
+	if !extendedSystemCollectionDue(&state, now.Add(time.Second), true) {
+		t.Fatal("manual collection did not refresh extended system inventory")
 	}
 }
 
@@ -769,6 +935,12 @@ func TestPushPrometheusMetricsUsesLoggerContract(t *testing.T) {
 				OSName: "Debian GNU/Linux", OSVersion: "12", Kernel: "6.1.0", Architecture: "amd64",
 				MemoryTotalBytes: 8_000_000_000, MemoryAvailableBytes: 4_000_000_000,
 			},
+			Extended: ExtendedSystemSnapshot{
+				CPUModel: "Example CPU", LogicalCPUs: 4, UptimeSeconds: 123.5,
+				Load1: float64Pointer(0.25), Load5: float64Pointer(0.5), Load15: float64Pointer(0.75),
+				VirtualizationHint: "kvm",
+				Interfaces:         []InterfaceLinkSnapshot{{Interface: "eth0", LinkState: "up", SpeedBPS: 1_000_000_000}},
+			},
 			Disks: []DiskVolume{{
 				Device: "/dev/sda1", Filesystem: "ext4", MountPoint: "/", TotalBytes: 1000, AvailableBytes: 600,
 			}},
@@ -806,13 +978,17 @@ func TestPushPrometheusMetricsUsesLoggerContract(t *testing.T) {
 		t.Fatalf("headers = content-type %q authorization %q", gotContentType, gotAuthorization)
 	}
 	for _, fragment := range []string{
-		`dnsnetscapeatlas_agent_info{host="host-a",host_id="host-a",zone="internal"} 1`,
-		`dnsnetscapeatlas_host_ip_info{cidr="10.42.1.10/24",company_public="false",host="host-a",interface="eth0",ip="10.42.1.10",subnet="10.42.1.0/24",zone="internal"} 1`,
-		`dnsnetscapeatlas_gateway_info{destination_subnet="0.0.0.0/0",gateway_host="10.42.1.1",gateway_interface="eth0",gateway_ip="10.42.1.1",gateway_subnet="10.42.1.0/24",gateway_zone="internal",observer="host-a",route_metric="100"} 1`,
-		`dnsnetscapeatlas_host_system_info{architecture="amd64",host="host-a",kernel="6.1.0",os_name="Debian GNU/Linux",os_version="12"} 1`,
-		`dnsnetscapeatlas_host_memory_total_bytes{host="host-a"} 8000000000`,
-		`dnsnetscapeatlas_host_disk_total_bytes{device="/dev/sda1",filesystem="ext4",host="host-a",mount_point="/"} 1000`,
-		`dnsnetscapeatlas_listener_info{bind_ip="0.0.0.0",host="host-a",port="443",process="nginx",protocol="tcp"} 1`,
+		`dnsnetscapeatlas_agent_info{host="host-a",host_id="host-a",host_name="host-a",zone="internal"} 1`,
+		`dnsnetscapeatlas_host_ip_info{cidr="10.42.1.10/24",company_public="false",host="host-a",host_name="host-a",interface="eth0",ip="10.42.1.10",subnet="10.42.1.0/24",zone="internal"} 1`,
+		`dnsnetscapeatlas_gateway_info{destination_subnet="0.0.0.0/0",gateway_host="10.42.1.1",gateway_interface="eth0",gateway_ip="10.42.1.1",gateway_subnet="10.42.1.0/24",gateway_zone="internal",observer="host-a",observer_name="host-a",route_metric="100"} 1`,
+		`dnsnetscapeatlas_host_system_info{architecture="amd64",host="host-a",host_name="host-a",kernel="6.1.0",os_name="Debian GNU/Linux",os_version="12"} 1`,
+		`dnsnetscapeatlas_host_memory_total_bytes{host="host-a",host_name="host-a"} 8000000000`,
+		`dnsnetscapeatlas_host_hardware_info{container="",cpu_model="Example CPU",host="host-a",host_name="host-a",virtualization="kvm"} 1`,
+		`dnsnetscapeatlas_host_logical_cpus{host="host-a",host_name="host-a"} 4`,
+		`dnsnetscapeatlas_host_uptime_seconds{host="host-a",host_name="host-a"} 123.5`,
+		`dnsnetscapeatlas_network_interface_speed_bits_per_second{host="host-a",host_name="host-a",interface="eth0",link_state="up"} 1000000000`,
+		`dnsnetscapeatlas_host_disk_total_bytes{device="/dev/sda1",filesystem="ext4",host="host-a",host_name="host-a",mount_point="/"} 1000`,
+		`dnsnetscapeatlas_listener_info{bind_ip="0.0.0.0",host="host-a",host_name="host-a",port="443",process="nginx",protocol="tcp"} 1`,
 		`source_company_public="false"`, `source_local="false"`, `source_process="curl"`, `source_subnet="10.42.1.0/24"`, `target_company_public="false"`, `target_ip="203.0.113.54"`, `target_local="false"`,
 		`dnsnetscapeatlas_flow_transmit_bits_per_second`,
 		`dnsnetscapeatlas_inferred_path_active_connections`,
@@ -825,9 +1001,133 @@ func TestPushPrometheusMetricsUsesLoggerContract(t *testing.T) {
 	if strings.Contains(gotBody, "pid=") || !strings.HasSuffix(gotBody, "\n") {
 		t.Fatalf("invalid Prometheus body:\n%s", gotBody)
 	}
-	listenerSample := `dnsnetscapeatlas_listener_info{bind_ip="0.0.0.0",host="host-a",port="443",process="nginx",protocol="tcp"} 1`
-	if strings.Count(gotBody, listenerSample) != 1 || !strings.Contains(gotBody, `dnsnetscapeatlas_listeners{host="host-a"} 1`) {
+	listenerSample := `dnsnetscapeatlas_listener_info{bind_ip="0.0.0.0",host="host-a",host_name="host-a",port="443",process="nginx",protocol="tcp"} 1`
+	if strings.Count(gotBody, listenerSample) != 1 || !strings.Contains(gotBody, `dnsnetscapeatlas_listeners{host="host-a",host_name="host-a"} 1`) {
 		t.Fatalf("duplicate logical listener metrics:\n%s", gotBody)
+	}
+}
+
+func TestPrometheusDiscoveryMetricsDescribeSplitDNSAndVantage(t *testing.T) {
+	now := time.Date(2026, 7, 30, 12, 0, 0, 0, time.UTC)
+	snapshot := Snapshot{
+		Host: HostSnapshot{ID: "pc@10.42.1.50", Name: "pc", Zone: "internal"},
+		Discovery: DiscoverySnapshot{
+			Enabled: true, Vantage: "corp-pc", ObservedAt: now,
+			TargetCatalog: TargetCatalogObservation{
+				Enabled: true, Up: true, Targets: 42, LimitReached: true,
+				Error: "target catalog target limit reached", ObservedAt: now,
+			},
+			Jobs: []DiscoveryJobObservation{
+				{Kind: "dns", Scheduled: 8, Limit: 512},
+				{Kind: "site", Scheduled: 512, Limit: 512, LimitReached: true},
+				{Kind: "tcp", Scheduled: 3, Limit: 1024},
+			},
+			DNS: []DNSObservation{{
+				Name: "portal.example.test", Resolver: "corp-dns", ResolverAddress: "192.168.100.23:53",
+				CNAME: "proxy.example.test", A: []string{"10.42.1.61"}, ObservedAt: now,
+			}},
+			Sites: []SiteObservation{{
+				Target: "portal", TargetSource: "prometheus_vhost_catalog",
+				Vantage: "corp-pc", Resolver: "corp-dns", ResolverAddress: "192.168.100.23:53",
+				URL: "https://portal.example.test/", Host: "portal.example.test", ResolvedIP: "10.42.1.61",
+				StatusCode: 200, Reachable: true, LatencyMillis: 25, Title: "Portal",
+				BodySHA256: "abc123", Headers: map[string]string{"Content-Type": "text/html", "Server": "nginx"},
+				Technologies: []string{"nginx"}, TLS: &TLSObservation{
+					Subject: "CN=portal.example.test", Issuer: "CN=Example CA", Version: "TLS 1.3",
+					Verified: true, NotAfter: now.Add(90 * 24 * time.Hour),
+				}, ObservedAt: now,
+			}},
+			VHosts: []VHostObservation{{
+				Server: "nginx", ConfigPath: "/etc/nginx/sites-enabled/portal.conf",
+				Names: []string{"portal.example.test"}, Listen: []string{"443 ssl"},
+				Upstreams: []string{"http://10.42.1.70:8080"}, TLS: true,
+			}},
+			TCPProbes: []TCPProbeObservation{{
+				Target: "portal-db", Vantage: "corp-pc", Host: "db.example.test", Port: 5432,
+				ResolvedIP: "10.42.1.80", Resolver: "corp-dns", ResolverAddress: "192.168.100.23:53",
+				Error: "dial tcp 10.42.1.80:5432: connection refused", ObservedAt: now,
+			}},
+			Applications: []ApplicationObservation{{
+				ProcessName: "nginx", SystemdUnit: "nginx.service", Protocol: "tcp",
+				BindIP: "0.0.0.0", Port: 443, VHosts: []string{"portal.example.test"},
+			}},
+		},
+		Observed: now,
+	}
+	body := prometheusMetrics(snapshot)
+	for _, fragment := range []string{
+		`dnsnetscapeatlas_discovery_enabled{host="pc@10.42.1.50",host_name="pc",observer="pc@10.42.1.50",vantage="corp-pc"} 1`,
+		`dnsnetscapeatlas_target_catalog_info`,
+		`error_class="limit_reached"`,
+		`dnsnetscapeatlas_target_catalog_up{host="pc@10.42.1.50",observer="pc@10.42.1.50",vantage="corp-pc"} 1`,
+		`dnsnetscapeatlas_target_catalog_targets{host="pc@10.42.1.50",observer="pc@10.42.1.50",vantage="corp-pc"} 42`,
+		`dnsnetscapeatlas_target_catalog_limit_reached{host="pc@10.42.1.50",observer="pc@10.42.1.50",vantage="corp-pc"} 1`,
+		`dnsnetscapeatlas_discovery_jobs_scheduled{host="pc@10.42.1.50",kind="site",observer="pc@10.42.1.50",vantage="corp-pc"} 512`,
+		`dnsnetscapeatlas_discovery_job_limit{host="pc@10.42.1.50",kind="site",observer="pc@10.42.1.50",vantage="corp-pc"} 512`,
+		`dnsnetscapeatlas_discovery_job_limit_reached{host="pc@10.42.1.50",kind="site",observer="pc@10.42.1.50",vantage="corp-pc"} 1`,
+		`dnsnetscapeatlas_dns_answer_info`,
+		`domain="portal.example.test"`,
+		`record_type="A"`,
+		`resolved_ip="10.42.1.61"`,
+		`resolver_address="192.168.100.23:53"`,
+		`dnsnetscapeatlas_site_probe_reachable`,
+		`dnsnetscapeatlas_site_probe_success`,
+		`site="portal"`,
+		`target_source="prometheus_vhost_catalog"`,
+		`tls_subject="CN=portal.example.test"`,
+		`dnsnetscapeatlas_site_tls_valid`,
+		`dnsnetscapeatlas_vhost_info`,
+		`backend="http://10.42.1.70:8080"`,
+		`dnsnetscapeatlas_tcp_probe_success`,
+		`error_class="connection_refused"`,
+		`dnsnetscapeatlas_application_service_info`,
+		`unit="nginx.service"`,
+	} {
+		if !strings.Contains(body, fragment) {
+			t.Fatalf("discovery metrics do not contain %q:\n%s", fragment, body)
+		}
+	}
+	if strings.Contains(body, "dial tcp") {
+		t.Fatalf("raw discovery error leaked into metrics:\n%s", body)
+	}
+	for _, metricName := range []string{
+		"dnsnetscapeatlas_discovery_jobs_scheduled",
+		"dnsnetscapeatlas_discovery_job_limit",
+		"dnsnetscapeatlas_discovery_job_limit_reached",
+		"dnsnetscapeatlas_target_catalog_enabled",
+		"dnsnetscapeatlas_target_catalog_up",
+		"dnsnetscapeatlas_target_catalog_targets",
+		"dnsnetscapeatlas_target_catalog_limit_reached",
+		"dnsnetscapeatlas_site_probe_reachable",
+		"dnsnetscapeatlas_site_probe_success",
+		"dnsnetscapeatlas_site_http_status_code",
+		"dnsnetscapeatlas_site_duration_milliseconds",
+		"dnsnetscapeatlas_site_tls_valid",
+		"dnsnetscapeatlas_site_tls_not_after_timestamp_seconds",
+	} {
+		line := metricSampleLine(body, metricName)
+		for _, dynamicLabel := range []string{"host_name=", "content_sha256=", "title=", "technologies=", "tls_subject=", "error_class="} {
+			if strings.Contains(line, dynamicLabel) {
+				t.Fatalf("%s retained high-churn label %q:\n%s", metricName, dynamicLabel, line)
+			}
+		}
+	}
+}
+
+func TestDiscoveryMetricErrorClassesAreBounded(t *testing.T) {
+	tests := map[string]string{
+		"DNS response code 3":                       "dns_not_found",
+		"dial tcp 10.0.0.8:443: connection refused": "connection_refused",
+		"context deadline exceeded":                 "timeout",
+		"x509: certificate has expired":             "tls_error",
+		"target catalog returned HTTP 403":          "authentication",
+		"target catalog target limit reached":       "limit_reached",
+		"unexpected implementation detail":          "other",
+	}
+	for message, want := range tests {
+		if got := discoveryMetricErrorClass(message); got != want {
+			t.Fatalf("error class for %q = %q, want %q", message, got, want)
+		}
 	}
 }
 

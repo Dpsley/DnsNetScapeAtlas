@@ -41,9 +41,22 @@ const hostFilter = '{host=~"${host:pipe}"}';
 const observerFilter = '{observer=~"${host:pipe}"}';
 const flowFilter = '{observer=~"${host:pipe}",protocol=~"${protocol:regex}"}';
 const pathFilter = '{observer=~"${host:pipe}",ingress_protocol=~"${protocol:regex}",egress_protocol=~"${protocol:regex}"}';
+const workstationFilter = '{host=~"${host:pipe}",vantage=~"(?i).*(pc|workstation|desktop|client).*"}';
 const recentPaths = `(time() - max by (observer, path_id) (dnsnetscapeatlas_inferred_path_last_seen_timestamp_seconds${pathFilter})) < 3600`;
 
-panel.description = "Compact topology map grouped by CIDR. Stable host/source_id/target_id/via_id labels are identities; host_name and endpoint host labels are display-only and may repeat. Older host_id-based metrics remain supported.";
+panel.title = "Infrastructure routing and workstation access";
+panel.description = "Documentation-style routing map: workstation vantage and Internet entry points → public edge → gateways → CIDR network zones → servers. Green/red/amber routes are read-only HTTP/TCP probe evidence from a workstation vantage; a failed probe means access was not confirmed for that endpoint, not that the whole server is down. Stable IDs remain identities and display host names may repeat.";
+const previousMapBottom = Number(panel.gridPos?.y ?? 3) + Number(panel.gridPos?.h ?? 16);
+const desiredMapHeight = 24;
+const mapHeightDelta = Math.max(0, desiredMapHeight - Number(panel.gridPos?.h ?? 0));
+panel.gridPos = { ...(panel.gridPos ?? {}), h: desiredMapHeight, w: 24, x: 0 };
+if (mapHeightDelta > 0) {
+  for (const dashboardPanel of dashboard.panels ?? []) {
+    if (dashboardPanel.id !== panel.id && Number(dashboardPanel.gridPos?.y) >= previousMapBottom) {
+      dashboardPanel.gridPos.y += mapHeightDelta;
+    }
+  }
+}
 panel.options.getOption = normalizeNewlines(fs.readFileSync(mapPath, "utf8")).trimEnd();
 panel.targets = [
   target("A", `max by (${flowLabels}) (dnsnetscapeatlas_flow_active_connections${flowFilter})`),
@@ -68,6 +81,14 @@ panel.targets = [
   target("T", `max by (host, host_name) (dnsnetscapeatlas_host_load_15${hostFilter})`),
   target("U", `max by (host, host_name, interface, link_state) (dnsnetscapeatlas_network_interface_link_info${hostFilter})`),
   target("V", `max by (host, host_name, interface, link_state) (dnsnetscapeatlas_network_interface_speed_bits_per_second${hostFilter})`),
+  target("W", `max by (host, host_name, observer, vantage) (dnsnetscapeatlas_discovery_enabled${workstationFilter})`),
+  target("X", `max by (host, host_name) (dnsnetscapeatlas_snapshot_timestamp_seconds${hostFilter})`),
+  // Keep the complete stable site identity. Dropping resolver/path/url before
+  // the max would turn split-DNS or per-path mixed results into a false
+  // positive whenever any one observation is reachable.
+  target("Y", `max by (observer, host, host_name, vantage, site, url, domain, resolved_ip, scheme, port, path, resolver, resolver_address) (dnsnetscapeatlas_site_probe_reachable${workstationFilter})`),
+  target("Z", `max by (observer, host, host_name, vantage, target_name, domain, target_address, target_port, resolver, resolver_address, error_class) (dnsnetscapeatlas_tcp_probe_success${workstationFilter})`),
+  target("AA", `max by (observer, host, host_name, vantage) (dnsnetscapeatlas_discovery_timestamp_seconds${workstationFilter})`),
 ];
 
 const interfacePanel = dashboard.panels.find((candidate) => candidate.id === 8);
@@ -111,7 +132,7 @@ for (const dashboardPanel of dashboard.panels ?? []) {
   }
 }
 
-dashboard.version = Math.max(Number(dashboard.version) || 0, 7);
+dashboard.version = Math.max(Number(dashboard.version) || 0, 8);
 fs.writeFileSync(dashboardPath, `${JSON.stringify(dashboard, null, 2)}\n`);
 
 if (fs.existsSync(sitesDashboardPath) && fs.existsSync(siteMapPath)) {

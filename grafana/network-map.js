@@ -4,6 +4,14 @@ const NODE_COLORS = {
   companyExternal: "#3BA272",
   gateway: "#2979FF",
   behindGateway: "#26C6DA",
+  workstation: "#0891B2",
+  networkZone: "#64748B",
+};
+const STATUS_COLORS = {
+  fresh: "#22C55E",
+  aging: "#F59E0B",
+  stale: "#EF4444",
+  unknown: "#94A3B8",
 };
 const EDGE_WIDTH = 1.4;
 const GRAPH_SERIES_ID = "dnsnetscapeatlas-network-map";
@@ -16,6 +24,8 @@ const isDark = context.grafana.theme?.isDark ?? true;
 const textColor = isDark ? "#D8D9DA" : "#24292F";
 const mutedColor = isDark ? "#A6A8AB" : "#57606A";
 const panelColor = isDark ? "rgba(24, 27, 31, 0.92)" : "rgba(255, 255, 255, 0.94)";
+const sectionBorderColor = isDark ? "rgba(148,163,184,.38)" : "rgba(71,85,105,.34)";
+const sectionFill = isDark ? "rgba(15,23,42,.22)" : "rgba(248,250,252,.62)";
 const chartWidth = context.panel.chart?.getWidth?.() ?? 1400;
 const chartHeight = context.panel.chart?.getHeight?.() ?? 680;
 
@@ -383,6 +393,37 @@ function ensureHost(hostReference, row = {}) {
   return host;
 }
 
+// Workstations are selected by an explicit discovery vantage (for example
+// `corp-pc`), never by the machine name or by the workstation hosts file.
+for (const row of rowsFor("W", "vantage")) {
+  const host = ensureHost(cell(row, "host") || cell(row, "observer"), row);
+  if (!host) {
+    continue;
+  }
+  host.workstationVantages = host.workstationVantages ?? new Set();
+  host.workstationVantages.add(text(cell(row, "vantage"), "workstation"));
+  host.isWorkstation = true;
+}
+
+for (const row of rowsFor("AA", "vantage")) {
+  const host = ensureHost(cell(row, "host") || cell(row, "observer"), row);
+  if (!host) {
+    continue;
+  }
+  host.discoveryTimestamps = host.discoveryTimestamps ?? new Map();
+  host.discoveryTimestamps.set(
+    text(cell(row, "vantage"), "workstation"),
+    number(row.__value)
+  );
+}
+
+for (const row of rowsFor("X", "host")) {
+  const host = ensureHost(cell(row, "host"), row);
+  if (host) {
+    host.snapshotTimestamp = number(row.__value);
+  }
+}
+
 for (const row of rowsFor("C", "ip")) {
   const ip = text(cell(row, "ip"), "");
   const host = ensureHost(cell(row, "host"), row);
@@ -608,10 +649,14 @@ const subnetColorAssignments = new Map();
 
 function subnetColorCandidate(subnet, attempt = 0) {
   const key = subnet || "private";
-  const hue = 180 + (hashIndex(`${key}:h`, 31) + attempt * 7) % 31;
-  const saturation = 64 + (hashIndex(`${key}:s`, 18) + attempt * 5) % 18;
-  const lightness = 45 + (hashIndex(`${key}:l`, 12) + attempt) % 12;
-  return `hsl(${hue}, ${saturation}%, ${lightness}%)`;
+  const palette = ["#0891B2", "#D97706", "#7C3AED", "#2563EB", "#0F766E", "#C2416C"];
+  const paletteIndex = (hashIndex(key, palette.length) + attempt) % palette.length;
+  if (attempt < palette.length) {
+    return palette[paletteIndex];
+  }
+  const baseHues = [190, 34, 263, 217, 168, 335];
+  const cycle = Math.floor(attempt / palette.length);
+  return `hsl(${(baseHues[paletteIndex] + cycle * 13) % 360}, ${62 + cycle % 3 * 5}%, ${44 + cycle % 4 * 3}%)`;
 }
 
 function subnetColor(subnet) {
@@ -754,6 +799,80 @@ function ensureEndpointNode(
   return node;
 }
 
+function observedAddressForNode(node, ip) {
+  return node?.host?.addresses?.find((address) => address.ip === ip) ?? null;
+}
+
+// A managed host can be multihomed. Keep its canonical card, but create an
+// address-specific server card when a probe reached a non-primary interface.
+// Routing that observation through the aggregate host.zone would otherwise
+// send an internal address of a mixed host through the public egress.
+function ensureObservedAddressEndpoint(canonicalNode, ip) {
+  if (!canonicalNode || !ip || canonicalNode.ip === ip || !canonicalNode.host) {
+    return canonicalNode;
+  }
+  const address = observedAddressForNode(canonicalNode, ip);
+  if (!address) {
+    return canonicalNode;
+  }
+  const id = `address:${canonicalNode.host.key}:${ip}`;
+  if (!nodesByID.has(id)) {
+    nodesByID.set(id, {
+      id,
+      name: `${canonicalNode.displayName} (${ip})`,
+      displayName: canonicalNode.displayName,
+      hostname: canonicalNode.hostname,
+      ip,
+      subnet: address.subnet || (isInternalIP(ip) ? fallbackPrivateSubnet(ip) : ""),
+      subnetInferred: Boolean(address.subnetInferred),
+      zone: normalizeZone(address.zone, ip),
+      companyPublic: Boolean(address.companyPublic),
+      category: 4,
+      symbolSize: 40,
+      itemStyle: {
+        color: subnetColor(address.subnet),
+        borderColor: isDark ? "#101317" : "#FFFFFF",
+        borderWidth: 2,
+      },
+      host: canonicalNode.host,
+      canonicalNodeID: canonicalNode.id,
+      isAddressEndpoint: true,
+      incoming: 0,
+      outgoing: 0,
+    });
+  }
+  return nodesByID.get(id);
+}
+
+function ensureUnresolvedProbeEndpoint(observer, targetName) {
+  const normalizedName = text(targetName, "unresolved");
+  const id = `probe-unresolved:${text(observer, "unknown")}:${normalizedName.toLowerCase()}`;
+  if (!nodesByID.has(id)) {
+    nodesByID.set(id, {
+      id,
+      name: normalizedName,
+      displayName: normalizedName,
+      hostname: normalizedName,
+      ip: "",
+      subnet: "",
+      subnetInferred: false,
+      zone: "external",
+      companyPublic: false,
+      category: 0,
+      symbolSize: 24,
+      itemStyle: {
+        color: STATUS_COLORS.stale,
+        borderColor: isDark ? "#101317" : "#FFFFFF",
+        borderWidth: 2,
+      },
+      unresolvedProbe: true,
+      incoming: 0,
+      outgoing: 0,
+    });
+  }
+  return nodesByID.get(id);
+}
+
 for (const host of hostsByIdentity.values()) {
   if (host.addresses.length > 0) {
     ensureHostNode(host);
@@ -885,6 +1004,94 @@ const flowRows = rowsFor("A", "source_ip");
 for (const row of flowRows) {
   ensureFlowNodes(row);
 }
+
+const reachabilityObservations = [];
+
+function recordReachability(row, kind) {
+  const observer = text(cell(row, "observer") || cell(row, "host"), "");
+  const observerHost = hostForReference(observer) ??
+    ensureHost(cell(row, "host") || observer, row);
+  if (!observerHost) {
+    return;
+  }
+  const vantage = text(cell(row, "vantage"), "workstation");
+  observerHost.isWorkstation = true;
+  observerHost.workstationVantages = observerHost.workstationVantages ?? new Set();
+  observerHost.workstationVantages.add(vantage);
+  const sourceNode = ensureHostNode(observerHost);
+  const targetIP = text(
+    kind === "http" ? cell(row, "resolved_ip") : cell(row, "target_address"),
+    ""
+  );
+  const targetName = text(
+    kind === "http"
+      ? cell(row, "domain") || cell(row, "site")
+      : cell(row, "target_name") || cell(row, "domain"),
+    targetIP || "unresolved"
+  );
+  const canonicalTargetNode = targetIP
+    ? ensureEndpointNode(targetIP, targetName, "", "", observer)
+    : null;
+  const targetNode = targetIP
+    ? ensureObservedAddressEndpoint(canonicalTargetNode, targetIP)
+    : ensureUnresolvedProbeEndpoint(observer, targetName);
+  if (sourceNode.id === targetNode.id) {
+    return;
+  }
+  const observedAddress = observedAddressForNode(targetNode, targetIP) ??
+    observedAddressForNode(canonicalTargetNode, targetIP);
+  const targetZone = targetIP
+    ? normalizeZone(observedAddress?.zone, targetIP)
+    : "unresolved";
+  const targetSubnet = targetZone === "internal"
+    ? text(observedAddress?.subnet, fallbackPrivateSubnet(targetIP))
+    : "";
+  const snapshotTimestamp = number(observerHost.snapshotTimestamp);
+  const observedAgeSeconds = snapshotTimestamp
+    ? Math.max(0, Date.now() / 1000 - snapshotTimestamp)
+    : null;
+  const discoveryTimestamp = number(
+    observerHost.discoveryTimestamps?.get(vantage)
+  );
+  const discoveryAgeSeconds = discoveryTimestamp
+    ? Math.max(0, Date.now() / 1000 - discoveryTimestamp)
+    : null;
+  reachabilityObservations.push({
+    sourceNode,
+    targetNode,
+    kind,
+    success: Boolean(targetIP) && number(row.__value) > 0,
+    protocol: kind === "http" ? text(cell(row, "scheme"), "http") : "tcp",
+    port: text(
+      kind === "http" ? cell(row, "port") : cell(row, "target_port"),
+      kind === "http" && text(cell(row, "scheme"), "http") === "https" ? "443" : "80"
+    ),
+    name: targetName,
+    vantage,
+    targetIP,
+    targetZone,
+    targetSubnet,
+    unresolved: !targetIP,
+    sourceFreshness: timestampFreshness(discoveryTimestamp),
+    snapshotTimestamp,
+    observedAgeSeconds,
+    discoveryTimestamp,
+    discoveryAgeSeconds,
+    url: text(cell(row, "url"), ""),
+    path: text(cell(row, "path"), ""),
+    resolver: text(cell(row, "resolver"), ""),
+    resolverAddress: text(cell(row, "resolver_address"), ""),
+    errorClass: text(cell(row, "error_class"), ""),
+  });
+}
+
+for (const row of rowsFor("Y", "resolved_ip")) {
+  recordReachability(row, "http");
+}
+for (const row of rowsFor("Z", "target_address")) {
+  recordReachability(row, "tcp");
+}
+
 const companyEgressNodes = [...nodesByID.values()]
   .filter((node) => node.companyPublic && !node.isGateway)
   .sort((left, right) => left.id.localeCompare(right.id));
@@ -1192,30 +1399,69 @@ assignDistinctSubnetColors(
     .map((node) => node.subnet || "private")
 );
 
+function timestampFreshness(timestamp) {
+  if (!timestamp) {
+    return "unknown";
+  }
+  const age = Math.max(0, Date.now() / 1000 - timestamp);
+  if (age < 180) {
+    return "fresh";
+  }
+  if (age < 600) {
+    return "aging";
+  }
+  return "stale";
+}
+
+function freshnessStatus(host) {
+  return timestampFreshness(host?.snapshotTimestamp);
+}
+
+function applyDocumentCard(node, accentColor, width = 164) {
+  node.accentColor = accentColor;
+  node.freshnessStatus = freshnessStatus(node.host);
+  node.symbol = "roundRect";
+  node.symbolSize = [width, node.role === "workstation" ? 64 : 56];
+  node.itemStyle = {
+    ...(node.itemStyle ?? {}),
+    color: isDark ? "rgba(20, 30, 42, 0.98)" : "rgba(255, 255, 255, 0.98)",
+    borderColor: accentColor,
+    borderWidth: node.role === "workstation" ? 3 : 2,
+    shadowBlur: isDark ? 4 : 8,
+    shadowColor: isDark ? "rgba(0,0,0,.35)" : "rgba(15,23,42,.12)",
+  };
+}
+
 for (const node of nodes) {
   if (node.isGateway) {
     node.role = "gateway";
     node.category = 3;
-    node.symbol = "diamond";
-    node.symbolSize = Math.max(36, node.symbolSize);
-    node.itemStyle.color = NODE_COLORS.gateway;
+    applyDocumentCard(node, NODE_COLORS.gateway, 176);
+  } else if (node.host?.isWorkstation) {
+    node.role = "workstation";
+    node.category = 5;
+    applyDocumentCard(node, NODE_COLORS.workstation, 188);
   } else if (node.companyPublic) {
     node.role = "company-external";
     node.category = 2;
-    node.itemStyle.color = NODE_COLORS.companyExternal;
+    applyDocumentCard(node, NODE_COLORS.companyExternal);
   } else if (node.zone === "external" || node.zone === "mixed") {
     node.role = node.host ? "external-agent" : "unmanaged-external";
     node.category = node.host ? 1 : 0;
-    node.itemStyle.color = node.host ? NODE_COLORS.externalAgent : NODE_COLORS.unmanagedExternal;
+    if (node.host) {
+      applyDocumentCard(node, NODE_COLORS.externalAgent);
+    } else {
+      node.itemStyle.color = NODE_COLORS.unmanagedExternal;
+    }
   } else {
     node.role = "behind-gateway";
     node.category = 4;
-    node.itemStyle.color = subnetColor(node.subnet);
+    applyDocumentCard(node, subnetColor(node.subnet));
   }
 }
 
 for (const node of nodes) {
-  if (node.role !== "behind-gateway") {
+  if (node.isGateway || node.zone !== "internal") {
     continue;
   }
   const candidates = [...(gatewaysBySubnet.get(node.subnet)?.values() ?? [])]
@@ -1228,23 +1474,109 @@ for (const node of nodes) {
   }
 }
 
-for (const node of nodes) {
-  if (!node.parentGateway) {
-    continue;
+const networkZonesBySubnet = new Map();
+const zoneMembersBySubnet = new Map();
+for (const node of nodes.filter((candidate) => candidate.role === "behind-gateway")) {
+  const subnet = node.subnet || "private";
+  const members = zoneMembersBySubnet.get(subnet) ?? [];
+  members.push(node);
+  zoneMembersBySubnet.set(subnet, members);
+}
+
+for (const [subnet, members] of [...zoneMembersBySubnet.entries()]
+  .sort(([left], [right]) => compareSubnetNames(left, right))) {
+  members.sort((left, right) => left.id.localeCompare(right.id));
+  const accent = subnetColor(subnet);
+  const zoneNode = {
+    id: `zone:${subnet}`,
+    name: subnet,
+    displayName: subnet,
+    ip: "",
+    subnet,
+    zone: "internal",
+    role: "network-zone",
+    nodeType: "network-zone",
+    category: 6,
+    symbol: "roundRect",
+    // Final dimensions are calculated from the rendered member-card sizes in
+    // applyDocumentationLayout. Keeping a small provisional size here avoids
+    // coupling data collection to the current panel width.
+    symbolSize: [220, 136],
+    accentColor: accent,
+    itemStyle: {
+      color: isDark ? "rgba(30, 41, 59, .52)" : "rgba(248, 250, 252, .94)",
+      borderColor: accent,
+      borderWidth: 1.5,
+      borderType: "dashed",
+      shadowBlur: 0,
+    },
+    members: members.map((member) => member.id),
+    incoming: 0,
+    outgoing: 0,
+  };
+  nodes.push(zoneNode);
+  nodesByID.set(zoneNode.id, zoneNode);
+  networkZonesBySubnet.set(subnet, zoneNode);
+
+  const parentGatewayIDs = [...new Set(members.map((member) => member.parentGateway).filter(Boolean))].sort();
+  zoneNode.parentGateway = parentGatewayIDs[0] ?? "";
+  for (const gatewayID of parentGatewayIDs) {
+    links.push({
+      id: `topology:${gatewayID}:${zoneNode.id}`,
+      kind: "topology",
+      topologyRole: "gateway-zone",
+      source: gatewayID,
+      target: zoneNode.id,
+      subnet,
+      active: 0,
+      transmitBPS: 0,
+      label: subnet,
+      lineStyle: {
+        color: accent,
+        opacity: 0.46,
+        type: "dashed",
+        width: EDGE_WIDTH,
+      },
+    });
   }
+  for (const member of members) {
+    member.networkZoneID = zoneNode.id;
+    member.subnetGroup = subnet;
+    links.push({
+      id: `topology:${zoneNode.id}:${member.id}`,
+      kind: "topology",
+      topologyRole: "zone-member",
+      source: zoneNode.id,
+      target: member.id,
+      subnet,
+      active: 0,
+      transmitBPS: 0,
+      label: subnet,
+      symbol: ["none", "none"],
+      lineStyle: {
+        color: accent,
+        opacity: 0.22,
+        type: "dashed",
+        width: EDGE_WIDTH,
+      },
+    });
+  }
+}
+
+for (const workstation of nodes.filter((node) => node.role === "workstation" && node.parentGateway)) {
   links.push({
-    id: `topology:${node.parentGateway}:${node.id}`,
+    id: `topology:workstation:${workstation.id}:${workstation.parentGateway}`,
     kind: "topology",
-    source: node.parentGateway,
-    target: node.id,
-    subnet: node.subnet,
+    topologyRole: "workstation-uplink",
+    source: workstation.id,
+    target: workstation.parentGateway,
+    subnet: workstation.subnet,
     active: 0,
     transmitBPS: 0,
-    label: node.subnet,
-    symbol: ["none", "none"],
+    label: "routed",
     lineStyle: {
-      color: subnetColor(node.subnet),
-      opacity: 0.24,
+      color: NODE_COLORS.workstation,
+      opacity: 0.52,
       type: "dashed",
       width: EDGE_WIDTH,
     },
@@ -1278,6 +1610,128 @@ if (companyEgressNodes.length === 1) {
   }
 }
 
+const reachabilitySegments = new Map();
+for (const observation of reachabilityObservations) {
+  const { sourceNode, targetNode } = observation;
+  const chain = [sourceNode];
+  const sourceGateway = sourceNode.parentGateway
+    ? nodesByID.get(sourceNode.parentGateway)
+    : preferredGatewayForSubnet(sourceNode.subnet, sourceNode.host?.hostID ?? "");
+  if (sourceGateway) {
+    chain.push(sourceGateway);
+  }
+  if (observation.unresolved) {
+    // DNS failures have no address to place behind a public or private route.
+    // Keep the logical failed target visible after the workstation uplink.
+  } else if (observation.targetZone === "internal") {
+    const routedTargetSubnet = text(
+      targetNode.subnet,
+      observation.targetSubnet
+    );
+    const targetGateway = targetNode.parentGateway
+      ? nodesByID.get(targetNode.parentGateway)
+      : preferredGatewayForSubnet(
+        routedTargetSubnet,
+        sourceNode.host?.hostID ?? ""
+      );
+    if (targetGateway && targetGateway.id !== sourceGateway?.id) {
+      chain.push(targetGateway);
+    }
+    const targetZoneNode = targetNode.networkZoneID
+      ? nodesByID.get(targetNode.networkZoneID)
+      : networkZonesBySubnet.get(routedTargetSubnet);
+    if (targetZoneNode) {
+      chain.push(targetZoneNode);
+    }
+  } else if (companyEgressNodes.length === 1) {
+    chain.push(companyEgressNodes[0]);
+  }
+  chain.push(targetNode);
+
+  const uniqueChain = chain.filter((node, index, items) =>
+    node && items.findIndex((candidate) => candidate?.id === node.id) === index
+  );
+  const routeID = `probe-route:${sourceNode.id}:${targetNode.id}`;
+  for (let index = 0; index < uniqueChain.length - 1; index += 1) {
+    const source = uniqueChain[index];
+    const target = uniqueChain[index + 1];
+    const key = `${source.id}\u001f${target.id}`;
+    let segment = reachabilitySegments.get(key);
+    if (!segment) {
+      segment = {
+        source: source.id,
+        target: target.id,
+        successes: 0,
+        failures: 0,
+        currentSuccesses: 0,
+        currentFailures: 0,
+        staleEvidence: 0,
+        evidence: [],
+        routeOrigins: new Set(),
+      };
+      reachabilitySegments.set(key, segment);
+    }
+    if (observation.success) {
+      segment.successes += 1;
+    } else {
+      segment.failures += 1;
+    }
+    // Discovery runs every five minutes by default. Both the fresh (<3m) and
+    // aging (<10m) bands are current enough to describe the latest bounded
+    // probe pass; only >=10m/unknown evidence is demoted to stale context.
+    if (observation.sourceFreshness === "fresh" || observation.sourceFreshness === "aging") {
+      if (observation.success) {
+        segment.currentSuccesses += 1;
+      } else {
+        segment.currentFailures += 1;
+      }
+    } else {
+      segment.staleEvidence += 1;
+    }
+    segment.evidence.push(observation);
+    segment.routeOrigins.add(routeID);
+  }
+}
+
+for (const segment of reachabilitySegments.values()) {
+  const status = segment.currentSuccesses > 0 && segment.currentFailures > 0
+    ? "mixed"
+    : segment.currentSuccesses > 0
+      ? "reachable"
+      : segment.currentFailures > 0 ? "failed" : "stale";
+  const color = status === "reachable"
+    ? STATUS_COLORS.fresh
+    : status === "mixed"
+      ? STATUS_COLORS.aging
+      : status === "failed" ? STATUS_COLORS.stale : STATUS_COLORS.unknown;
+  const labels = [...new Set(segment.evidence.map((item) => `${item.protocol}:${item.port}`))].sort();
+  links.push({
+    id: `reachability:${segment.source}:${segment.target}`,
+    kind: "reachability",
+    source: segment.source,
+    target: segment.target,
+    status,
+    successes: segment.successes,
+    failures: segment.failures,
+    currentSuccesses: segment.currentSuccesses,
+    currentFailures: segment.currentFailures,
+    staleEvidence: segment.staleEvidence,
+    evidence: segment.evidence,
+    routeOrigins: [...segment.routeOrigins].sort(),
+    active: segment.successes,
+    transmitBPS: 0,
+    label: labels.length <= 2 ? labels.join(", ") : `${labels.length} probes`,
+    lineStyle: {
+      color,
+      opacity: status === "stale" ? 0.58 : 0.9,
+      type: status === "failed" ? "dashed" : status === "stale" ? "dotted" : "solid",
+      width: 2.4,
+      shadowBlur: status === "reachable" ? 5 : 0,
+      shadowColor: color,
+    },
+  });
+}
+
 const directedLinks = new Map();
 for (const link of links) {
   const key = `${link.source}\u001f${link.target}`;
@@ -1285,14 +1739,15 @@ for (const link of links) {
   group.push(link);
   directedLinks.set(key, group);
 }
+const directedLinkKeys = new Set(directedLinks.keys());
 for (const group of directedLinks.values()) {
-  const kindOrder = { direct: 0, inferred: 1, topology: 2 };
+  const kindOrder = { reachability: 0, direct: 1, inferred: 2, topology: 3 };
   group.sort((left, right) =>
     (kindOrder[left.kind] ?? 9) - (kindOrder[right.kind] ?? 9) ||
     left.id.localeCompare(right.id)
   );
-  const reverseExists = links.some((candidate) =>
-    candidate.source === group[0].target && candidate.target === group[0].source
+  const reverseExists = directedLinkKeys.has(
+    `${group[0].target}\u001f${group[0].source}`
   );
   group.forEach((link, index) => {
     if (link.source === link.target) {
@@ -1307,228 +1762,262 @@ for (const group of directedLinks.values()) {
   });
 }
 
-function applyNodeLabel(node) {
-  node.label = {
-    ...(node.label ?? {}),
-    show: Boolean(node.host || node.zone !== "external" || node.companyPublic),
-    position: "bottom",
-  };
-}
+let initialGraphZoom = 1;
 
-function positionRow(items, centerY, maxSpacing = 220) {
-  const sorted = [...items].sort((left, right) => left.id.localeCompare(right.id));
-  const spacing = sorted.length < 2 ? 0 : Math.max(105, Math.min(maxSpacing, 1440 / (sorted.length - 1)));
-  sorted.forEach((node, index) => {
-    node.x = (index - (sorted.length - 1) / 2) * spacing;
-    node.y = centerY;
-    applyNodeLabel(node);
+function applyDocumentationLayout() {
+  const workstations = nodes.filter((node) => node.role === "workstation")
+    .sort((left, right) => left.id.localeCompare(right.id));
+  const internet = nodes.filter((node) => node.role === "unmanaged-external")
+    .sort((left, right) => left.id.localeCompare(right.id));
+  const edgeNodes = nodes.filter((node) =>
+    node.role === "external-agent" || node.role === "company-external"
+  ).sort((left, right) => left.id.localeCompare(right.id));
+  const gateways = nodes.filter((node) => node.role === "gateway")
+    .sort((left, right) => {
+      const leftIP = ipv4Number(left.ip);
+      const rightIP = ipv4Number(right.ip);
+      return leftIP !== null && rightIP !== null
+        ? leftIP - rightIP || left.id.localeCompare(right.id)
+        : left.id.localeCompare(right.id);
+    });
+  const zones = nodes.filter((node) => node.role === "network-zone")
+    .sort((left, right) => compareSubnetNames(left.subnet, right.subnet));
+
+  workstations.forEach((node, index) => {
+    node.x = -980;
+    node.y = (index - (workstations.length - 1) / 2) * 150;
+    node.tier = "entry";
   });
-}
 
-function positionExternalGrid(items) {
-  const sorted = [...items].sort((left, right) => left.id.localeCompare(right.id));
-  if (!sorted.length) {
-    return;
-  }
-  const availableWidth = Math.max(900, Math.min(1500, chartWidth * 1.25));
-  const columns = Math.min(24, Math.max(1, Math.ceil(Math.sqrt(sorted.length * 4))));
-  const rows = Math.ceil(sorted.length / columns);
-  const spacingX = columns < 2 ? 0 : Math.min(72, availableWidth / (columns - 1));
-  const spacingY = rows < 2 ? 0 : Math.min(54, 280 / (rows - 1));
-  const symbolSize = Math.max(
-    8,
-    Math.min(18, spacingX || 18, (spacingY || 26) * 0.7)
+  const internetColumns = Math.min(8, Math.max(1, Math.ceil(Math.sqrt(internet.length * 1.8))));
+  internet.forEach((node, index) => {
+    const row = Math.floor(index / internetColumns);
+    const column = index % internetColumns;
+    node.x = -1080 + column * 54;
+    node.y = -520 + row * 48;
+    node.symbolSize = Math.min(18, Math.max(9, number(node.symbolSize)));
+    node.tier = "unmanaged-external";
+  });
+
+  edgeNodes.forEach((node, index) => {
+    node.x = -640;
+    node.y = (index - (edgeNodes.length - 1) / 2) * 150;
+    node.tier = "edge";
+  });
+
+  gateways.forEach((node, index) => {
+    node.x = -260;
+    node.y = (index - (gateways.length - 1) / 2) * 170;
+    node.tier = "transit";
+    node.gatewayTree = index;
+  });
+
+  const networkSectionWidth = Math.max(220, chartWidth * 0.44 - 40);
+  const zoneColumnGap = 52;
+  const zoneRowGap = 64;
+  const minimumZoneWidth = 204;
+  const zoneColumns = Math.max(1, Math.min(
+    2,
+    Math.floor((networkSectionWidth + zoneColumnGap) /
+      (minimumZoneWidth + zoneColumnGap))
+  ));
+  const availableZoneWidth = Math.max(
+    minimumZoneWidth,
+    (networkSectionWidth - (zoneColumns - 1) * zoneColumnGap) / zoneColumns
   );
-  sorted.forEach((node, index) => {
-    const row = Math.floor(index / columns);
-    const column = index % columns;
-    const itemsInRow = Math.min(columns, sorted.length - row * columns);
-    node.x = (column - (itemsInRow - 1) / 2) * spacingX;
-    node.y = -620 + (row - (rows - 1) / 2) * spacingY;
-    node.symbolSize = symbolSize;
-    applyNodeLabel(node);
-  });
-}
-
-const unmanagedExternalNodes = nodes.filter((node) => node.role === "unmanaged-external");
-const externalAgentNodes = nodes.filter((node) => node.role === "external-agent");
-const companyPublicNodes = nodes.filter((node) => node.role === "company-external");
-const gatewayNodes = nodes.filter((node) => node.role === "gateway");
-const internalNodes = nodes.filter((node) => node.role === "behind-gateway");
-
-for (const node of nodes) {
-  node.tier = node.role;
-}
-
-positionExternalGrid(unmanagedExternalNodes);
-positionRow(externalAgentNodes, -310, 210);
-positionRow(companyPublicNodes, 0, 210);
-
-const internalGroups = new Map();
-for (const node of internalNodes) {
-  const subnet = node.subnet || "private";
-  const group = internalGroups.get(subnet) ?? [];
-  group.push(node);
-  internalGroups.set(subnet, group);
-  node.subnetGroup = subnet;
-  node.tier = node.parentGateway ? "gateway-subnet" : "local-subnet";
-}
-
-const GATEWAY_LEVEL_Y = 300;
-const LOCAL_SUBNET_LEVEL_Y = 720;
-const LOCAL_MEMBER_COLUMN_SPACING = 110;
-const LOCAL_MEMBER_ROW_SPACING = 100;
-const LOCAL_SUBNET_HORIZONTAL_GAP = 70;
-const LOCAL_GATEWAY_TREE_GAP = 160;
-const LOCAL_GATEWAY_TREE_MIN_WIDTH = 220;
-
-const subnetLayouts = [...internalGroups.entries()]
-  .sort(([left], [right]) => compareSubnetNames(left, right))
-  .map(([subnet, members]) => {
-    members.sort((left, right) => left.id.localeCompare(right.id));
-    const parentGateway = members
-      .map((member) => member.parentGateway)
+  const zoneLayouts = zones.map((zoneNode, zoneIndex) => {
+    const members = (zoneNode.members ?? [])
+      .map((id) => nodesByID.get(id))
       .filter(Boolean)
-      .sort()[0] ?? "";
-    const columns = Math.min(
-      4,
-      Math.max(1, Math.ceil(Math.sqrt(members.length * 1.5)))
+      .sort((left, right) => left.id.localeCompare(right.id));
+    const memberWidths = members.map((member) =>
+      Array.isArray(member.symbolSize) ? number(member.symbolSize[0]) : number(member.symbolSize)
     );
+    const memberHeights = members.map((member) =>
+      Array.isArray(member.symbolSize) ? number(member.symbolSize[1]) : number(member.symbolSize)
+    );
+    const memberWidth = Math.max(164, ...memberWidths);
+    const memberHeight = Math.max(56, ...memberHeights);
+    const paddingX = 18;
+    const headerHeight = 48;
+    const paddingBottom = 18;
+    const memberGapX = 18;
+    const memberGapY = 24;
+    const maximumMemberColumns = Math.max(1, Math.floor(
+      (availableZoneWidth - paddingX * 2 + memberGapX) /
+        (memberWidth + memberGapX)
+    ));
+    const memberColumns = Math.max(1, Math.min(
+      2,
+      members.length || 1,
+      maximumMemberColumns
+    ));
+    const memberRows = Math.max(1, Math.ceil(members.length / memberColumns));
+    const contentWidth = memberColumns * memberWidth +
+      Math.max(0, memberColumns - 1) * memberGapX;
+    const contentHeight = memberRows * memberHeight +
+      Math.max(0, memberRows - 1) * memberGapY;
+    const width = Math.max(minimumZoneWidth, contentWidth + paddingX * 2);
+    const height = Math.max(136, headerHeight + contentHeight + paddingBottom);
+    zoneNode.symbolSize = [width, height];
+    zoneNode.layoutGeometry = {
+      width,
+      height,
+      memberWidth,
+      memberHeight,
+      memberColumns,
+      memberRows,
+      memberGapX,
+      memberGapY,
+      headerHeight,
+    };
     return {
-      subnet,
+      zoneNode,
+      zoneIndex,
       members,
-      parentGateway,
-      columns,
-      width: Math.max(
-        150,
-        (columns - 1) * LOCAL_MEMBER_COLUMN_SPACING + 90
-      ),
+      column: zoneIndex % zoneColumns,
+      row: Math.floor(zoneIndex / zoneColumns),
+      ...zoneNode.layoutGeometry,
     };
   });
 
-const gatewayIDs = new Set(gatewayNodes.map((gateway) => gateway.id));
-const sortedGateways = [...gatewayNodes].sort((left, right) => {
-  const leftIP = ipv4Number(left.ip);
-  const rightIP = ipv4Number(right.ip);
-  if (leftIP !== null && rightIP !== null && leftIP !== rightIP) {
-    return leftIP - rightIP;
+  const zoneRowCount = Math.max(1, Math.ceil(zoneLayouts.length / zoneColumns));
+  const rowHeights = Array.from({ length: zoneRowCount }, (_, row) =>
+    Math.max(136, ...zoneLayouts.filter((layout) => layout.row === row)
+      .map((layout) => layout.height))
+  );
+  const columnWidths = Array.from({ length: zoneColumns }, (_, column) =>
+    Math.max(minimumZoneWidth, ...zoneLayouts.filter((layout) => layout.column === column)
+      .map((layout) => layout.width))
+  );
+  const totalZoneHeight = rowHeights.reduce((sum, height) => sum + height, 0) +
+    Math.max(0, rowHeights.length - 1) * zoneRowGap;
+  const rowCenters = [];
+  let rowTop = -totalZoneHeight / 2;
+  for (const rowHeight of rowHeights) {
+    rowCenters.push(rowTop + rowHeight / 2);
+    rowTop += rowHeight + zoneRowGap;
   }
-  return left.id.localeCompare(right.id);
-});
-const gatewayTrees = sortedGateways.map((gateway) => {
-  const subnets = subnetLayouts.filter((layout) => layout.parentGateway === gateway.id);
-  const childrenWidth = subnets.reduce((sum, layout) => sum + layout.width, 0) +
-    Math.max(0, subnets.length - 1) * LOCAL_SUBNET_HORIZONTAL_GAP;
-  return {
-    gateway,
-    subnets,
-    width: Math.max(LOCAL_GATEWAY_TREE_MIN_WIDTH, childrenWidth),
-  };
-});
-for (const subnet of subnetLayouts.filter((layout) =>
-  !layout.parentGateway || !gatewayIDs.has(layout.parentGateway)
-)) {
-  gatewayTrees.push({
-    gateway: null,
-    subnets: [subnet],
-    width: Math.max(LOCAL_GATEWAY_TREE_MIN_WIDTH, subnet.width),
-  });
-}
-
-const gatewayForestWidth = gatewayTrees.reduce((sum, tree) => sum + tree.width, 0) +
-  Math.max(0, gatewayTrees.length - 1) * LOCAL_GATEWAY_TREE_GAP;
-let gatewayTreeLeft = -gatewayForestWidth / 2;
-
-gatewayTrees.forEach((tree, treeIndex) => {
-  const treeCenterX = gatewayTreeLeft + tree.width / 2;
-  if (tree.gateway) {
-    const gateway = tree.gateway;
-    gateway.x = treeCenterX;
-    gateway.y = GATEWAY_LEVEL_Y;
-    gateway.subnetGroup = gateway.subnet || `gateway:${gateway.id}`;
-    gateway.gatewayTree = treeIndex;
-    gateway.tier = "gateway";
-    applyNodeLabel(gateway);
-    gateway.label = {
-      ...(gateway.label ?? {}),
-      show: true,
-      formatter: `${gateway.displayName}\n${gateway.subnetGroup}`,
-    };
+  const columnCenters = [];
+  let columnLeft = 220;
+  for (const columnWidth of columnWidths) {
+    columnCenters.push(columnLeft + columnWidth / 2);
+    columnLeft += columnWidth + zoneColumnGap;
   }
 
-  const childrenWidth = tree.subnets.reduce((sum, subnet) => sum + subnet.width, 0) +
-    Math.max(0, tree.subnets.length - 1) * LOCAL_SUBNET_HORIZONTAL_GAP;
-  let subnetLeft = treeCenterX - childrenWidth / 2;
-  tree.subnets.forEach((subnetLayout, subnetIndex) => {
+  for (const layout of zoneLayouts) {
     const {
-      subnet, members, columns, width,
-    } = subnetLayout;
-    const subnetCenterX = subnetLeft + width / 2;
+      zoneNode, zoneIndex, members, column, row, width, height,
+      memberWidth, memberHeight, memberColumns, memberRows,
+      memberGapX, memberGapY, headerHeight,
+    } = layout;
+    zoneNode.x = columnCenters[column];
+    zoneNode.y = rowCenters[row];
+    zoneNode.tier = "network-zone";
+    zoneNode.subnetGroup = zoneNode.subnet;
+    zoneNode.subnetCluster = zoneIndex;
+    zoneNode.gatewayTree = gateways.findIndex((gateway) => gateway.id === zoneNode.parentGateway);
+
+    const firstMemberY = zoneNode.y - height / 2 + headerHeight + memberHeight / 2;
     members.forEach((member, memberIndex) => {
-      const row = Math.floor(memberIndex / columns);
-      const column = memberIndex % columns;
+      const memberRow = Math.floor(memberIndex / memberColumns);
+      const memberColumn = memberIndex % memberColumns;
       const membersInRow = Math.min(
-        columns,
-        members.length - row * columns
+        memberColumns,
+        members.length - memberRow * memberColumns
       );
-      member.x = subnetCenterX +
-        (column - (membersInRow - 1) / 2) * LOCAL_MEMBER_COLUMN_SPACING;
-      member.y = LOCAL_SUBNET_LEVEL_Y + row * LOCAL_MEMBER_ROW_SPACING;
-      member.gatewayTree = treeIndex;
-      member.subnetCluster = subnetIndex;
-      applyNodeLabel(member);
+      member.x = zoneNode.x +
+        (memberColumn - (membersInRow - 1) / 2) * (memberWidth + memberGapX);
+      member.y = firstMemberY + memberRow * (memberHeight + memberGapY);
+      member.tier = "server";
+      member.gatewayTree = zoneNode.gatewayTree;
+      member.subnetCluster = zoneIndex;
+      member.subnetGroup = zoneNode.subnet;
     });
 
-    const subnetHeader = members[0];
-    if (subnetHeader) {
-      subnetHeader.subnetHeader = true;
-      subnetHeader.label = {
-        ...(subnetHeader.label ?? {}),
-        show: true,
-        formatter: `${subnetHeader.displayName}\n${subnet}`,
-      };
-    }
-    subnetLeft += width + LOCAL_SUBNET_HORIZONTAL_GAP;
+    // These bounds are useful both to tests and to hover code; every member
+    // centre plus half of its symbol must stay within this rectangle.
+    zoneNode.layoutBounds = {
+      left: zoneNode.x - width / 2,
+      right: zoneNode.x + width / 2,
+      top: zoneNode.y - height / 2,
+      bottom: zoneNode.y + height / 2,
+      memberRows,
+    };
+  }
+
+  const positioned = new Set([
+    ...workstations, ...internet, ...edgeNodes, ...gateways, ...zones,
+    ...zones.flatMap((zone) => (zone.members ?? []).map((id) => nodesByID.get(id)).filter(Boolean)),
+  ].map((node) => node.id));
+  const fallback = nodes.filter((node) => !positioned.has(node.id))
+    .sort((left, right) => left.id.localeCompare(right.id));
+  fallback.forEach((node, index) => {
+    node.x = 180 + (index % 4) * 190;
+    node.y = 520 + Math.floor(index / 4) * 110;
+    node.tier = "unplaced";
   });
 
-  gatewayTreeLeft += tree.width + LOCAL_GATEWAY_TREE_GAP;
-});
-
-function normalizeNodeCoordinateAspect(items) {
-  if (items.length < 2) {
-    return;
-  }
-  const xs = items.map((node) => node.x);
-  const ys = items.map((node) => node.y);
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minY = Math.min(...ys);
-  const maxY = Math.max(...ys);
-  const width = maxX - minX;
-  const height = maxY - minY;
-  if (width <= 0 || height <= 0) {
-    return;
-  }
-  const viewWidth = Math.max(1, chartWidth - 120);
-  const viewHeight = Math.max(1, chartHeight - 140);
-  const viewAspect = viewWidth / viewHeight;
-  const coordinateAspect = width / height;
-  if (coordinateAspect < viewAspect) {
-    const centerX = (minX + maxX) / 2;
-    const scaleX = Math.min(4, viewAspect / coordinateAspect);
-    for (const node of items) {
-      node.x = centerX + (node.x - centerX) * scaleX;
+  const plottedNodes = nodes.filter((node) =>
+    Number.isFinite(node.x) && Number.isFinite(node.y)
+  );
+  if (plottedNodes.length > 1) {
+    const centerWidth = Math.max(...plottedNodes.map((node) => node.x)) -
+      Math.min(...plottedNodes.map((node) => node.x));
+    const centerHeight = Math.max(...plottedNodes.map((node) => node.y)) -
+      Math.min(...plottedNodes.map((node) => node.y));
+    const plotWidth = Math.max(1, chartWidth - Math.min(90, chartWidth * 0.07) -
+      Math.min(220, chartWidth * 0.22));
+    const plotHeight = Math.max(1, chartHeight - 170);
+    const baseScaleX = plotWidth / Math.max(1, centerWidth);
+    const baseScaleY = plotHeight / Math.max(1, centerHeight);
+    let requiredZoom = 1;
+    const sizeOf = (node) => Array.isArray(node.symbolSize)
+      ? node.symbolSize.map(number)
+      : [number(node.symbolSize), number(node.symbolSize)];
+    const requirePairSeparation = (left, right) => {
+      const [leftWidth, leftHeight] = sizeOf(left);
+      const [rightWidth, rightHeight] = sizeOf(right);
+      const deltaX = Math.abs(left.x - right.x);
+      const deltaY = Math.abs(left.y - right.y);
+      const requiredX = deltaX > 0
+        ? (leftWidth / 2 + rightWidth / 2 + 4) / (deltaX * baseScaleX)
+        : Infinity;
+      const requiredY = deltaY > 0
+        ? (leftHeight / 2 + rightHeight / 2 + 4) / (deltaY * baseScaleY)
+        : Infinity;
+      requiredZoom = Math.max(requiredZoom, Math.min(requiredX, requiredY));
+    };
+    for (let leftIndex = 0; leftIndex < zones.length; leftIndex += 1) {
+      for (let rightIndex = leftIndex + 1; rightIndex < zones.length; rightIndex += 1) {
+        requirePairSeparation(zones[leftIndex], zones[rightIndex]);
+      }
     }
-  } else if (coordinateAspect > viewAspect) {
-    const centerY = (minY + maxY) / 2;
-    const scaleY = Math.min(4, coordinateAspect / viewAspect);
-    for (const node of items) {
-      node.y = centerY + (node.y - centerY) * scaleY;
+    for (const zoneNode of zones) {
+      const members = (zoneNode.members ?? [])
+        .map((id) => nodesByID.get(id))
+        .filter(Boolean);
+      for (let leftIndex = 0; leftIndex < members.length; leftIndex += 1) {
+        for (let rightIndex = leftIndex + 1; rightIndex < members.length; rightIndex += 1) {
+          requirePairSeparation(members[leftIndex], members[rightIndex]);
+        }
+      }
+    }
+    initialGraphZoom = Math.min(6, Math.max(1, requiredZoom));
+  }
+
+  for (const node of nodes) {
+    if (node.role === "network-zone") {
+      node.label = { show: true, position: "top", distance: -26 };
+    } else if (node.role === "unmanaged-external") {
+      node.label = { show: false, position: "bottom" };
+    } else {
+      node.label = { show: true, position: "inside" };
     }
   }
 }
 
-normalizeNodeCoordinateAspect(nodes);
+applyDocumentationLayout();
 
 if (!nodes.length) {
   return {
@@ -1547,6 +2036,20 @@ if (!nodes.length) {
 
 function hostTooltip(node) {
   node = nodesByID.get(node?.id) ?? node;
+  if (node?.nodeType === "network-zone") {
+    const members = (node.members ?? []).map((id) => nodesByID.get(id)).filter(Boolean);
+    return [
+      `<strong>Network ${escapeHtml(node.subnet)}</strong>`,
+      node.parentGateway
+        ? `Gateway: ${escapeHtml(nodesByID.get(node.parentGateway)?.displayName ?? node.parentGateway)}`
+        : "Gateway: not observed",
+      `Servers / endpoints: ${escapeHtml(members.length)}`,
+      ...members.slice(0, 16).map((member) =>
+        `${escapeHtml(member.displayName)}${member.ip ? ` (${escapeHtml(member.ip)})` : ""}`
+      ),
+      members.length > 16 ? `+${members.length - 16} more` : "",
+    ].filter(Boolean).join("<br/>");
+  }
   const host = node.host;
   const gatewayRoutes = (node.gatewayRoutes ?? [])
     .sort((left, right) =>
@@ -1560,7 +2063,7 @@ function hostTooltip(node) {
   if (!host) {
     return [
       `<strong>${escapeHtml(node.displayName)}</strong>`,
-      `IP: ${escapeHtml(node.ip)}`,
+      node.unresolvedProbe ? "Address: unresolved by DNS" : `IP: ${escapeHtml(node.ip)}`,
       `Type: ${escapeHtml(node.role)}`,
       `Zone: ${escapeHtml(node.zone)}`,
       node.subnet ? `Subnet: ${escapeHtml(node.subnet)}` : "",
@@ -1598,9 +2101,16 @@ function hostTooltip(node) {
   return [
     `<strong>${escapeHtml(host.displayName)}</strong>`,
     `Host ID: ${escapeHtml(host.hostID)}`,
+    node.isAddressEndpoint
+      ? `Observed interface address: ${escapeHtml(node.ip)}${node.canonicalNodeID ? ` | canonical card ${escapeHtml(node.canonicalNodeID)}` : ""}`
+      : "",
     host.hostname !== host.hostID ? `DNS name: ${escapeHtml(host.hostname)}` : "",
     `Type: ${escapeHtml(node.role)}`,
-    `Zone: ${escapeHtml(host.zone)}`,
+    `Agent data: ${escapeHtml(node.freshnessStatus ?? "unknown")}`,
+    `Zone: ${escapeHtml(node.zone || host.zone)}`,
+    node.isAddressEndpoint && node.subnet
+      ? `Observed subnet: ${escapeHtml(node.subnet)}`
+      : "",
     node.parentGateway
       ? `Gateway: ${escapeHtml(nodesByID.get(node.parentGateway)?.displayName ?? node.parentGateway)}`
       : "",
@@ -1633,6 +2143,43 @@ function hostTooltip(node) {
     listeners.length ? `<br/><strong>Open ports</strong><br/>${listeners.join("<br/>")}` : "",
     host.listeners.length > listeners.length ? `<br/>+${host.listeners.length - listeners.length} more` : "",
     gatewayRoutes.length ? `<br/><strong>Routes</strong><br/>${gatewayRoutes.join("<br/>")}` : "",
+  ].filter(Boolean).join("<br/>");
+}
+
+function reachabilityLinkTooltip(item) {
+  const source = nodesByID.get(item.source);
+  const target = nodesByID.get(item.target);
+  const rows = (item.evidence ?? []).slice(0, 20).map((observation) => {
+    const endpoint = [
+      observation.name,
+      observation.targetIP ? `(${observation.targetIP})` : "(DNS unresolved)",
+      `${observation.protocol}:${observation.port}`,
+    ].filter(Boolean).join(" ");
+    const resolver = observation.resolver || observation.resolverAddress
+      ? ` | DNS ${observation.resolver || "resolver"}${observation.resolverAddress ? ` @ ${observation.resolverAddress}` : ""}`
+      : "";
+    const requestPath = observation.url || observation.path
+      ? ` | ${observation.url || observation.path}`
+      : "";
+    const freshness = observation.sourceFreshness === "fresh"
+      ? "fresh discovery"
+      : `${observation.sourceFreshness} discovery evidence${observation.discoveryAgeSeconds === null ? "" : ` (${formatDuration(observation.discoveryAgeSeconds)} old)`}`;
+    const agentAge = observation.observedAgeSeconds === null
+      ? "agent snapshot age unknown"
+      : `agent snapshot ${formatDuration(observation.observedAgeSeconds)} old`;
+    return `${observation.success ? "reachable" : "probe failed"}: ${escapeHtml(endpoint)} ` +
+      `from ${escapeHtml(observation.vantage)} | ${escapeHtml(freshness)} | ${escapeHtml(agentAge)}` +
+      `${escapeHtml(resolver)}${escapeHtml(requestPath)}`;
+  });
+  return [
+    `<strong>Workstation reachability: ${escapeHtml(item.status)}</strong>`,
+    `${escapeHtml(source?.displayName ?? item.source)} &rarr; ${escapeHtml(target?.displayName ?? item.target)}`,
+    `Current successful probes: ${escapeHtml(item.currentSuccesses)} | current failed probes: ${escapeHtml(item.currentFailures)}`,
+    item.staleEvidence ? `Stale/unknown observations ignored for status: ${escapeHtml(item.staleEvidence)}` : "",
+    ...rows,
+    (item.evidence?.length ?? 0) > rows.length ? `+${item.evidence.length - rows.length} more` : "",
+    item.status === "failed" ? "Access was not confirmed for these endpoints; this does not prove the whole server is down." : "",
+    item.status === "stale" ? "No fresh probe evidence is available; the previous result is shown only as stale context." : "",
   ].filter(Boolean).join("<br/>");
 }
 
@@ -1702,6 +2249,22 @@ function inferredLinkTooltip(item) {
 function topologyLinkTooltip(item) {
   const source = nodesByID.get(item.source);
   const target = nodesByID.get(item.target);
+  if (item.topologyRole === "workstation-uplink") {
+    return [
+      "<strong>Workstation routed uplink</strong>",
+      `${escapeHtml(source?.displayName ?? item.source)} &rarr; ${escapeHtml(target?.displayName ?? item.target)}`,
+      `Source subnet: ${escapeHtml(item.subnet)}`,
+      "Source: route tables reported by Atlas agents",
+    ].join("<br/>");
+  }
+  if (item.topologyRole === "gateway-zone" || item.topologyRole === "zone-member") {
+    return [
+      `<strong>${item.topologyRole === "gateway-zone" ? "Routed network" : "Network membership"}</strong>`,
+      `${escapeHtml(source?.displayName ?? item.source)} &rarr; ${escapeHtml(target?.displayName ?? item.target)}`,
+      `Subnet: ${escapeHtml(item.subnet)}`,
+      "Source: route and interface evidence reported by Atlas agents",
+    ].join("<br/>");
+  }
   if (item.topologyRole === "public-egress") {
     return [
       "<strong>Gateway public egress</strong>",
@@ -1915,6 +2478,12 @@ function installRouteHoverHighlight(chart) {
     let nearest = null;
     let nearestDistance = Infinity;
     for (const node of nodes) {
+      // CIDR cards are large background containers. Treating their full area
+      // as a foreground node would steal hover events from probe edges and
+      // server cards rendered inside the container.
+      if (node.role === "network-zone") {
+        continue;
+      }
       const pixel = chart.convertToPixel(
         { seriesId: GRAPH_SERIES_ID },
         [node.x, node.y]
@@ -2027,19 +2596,25 @@ function installNodeLayering(chart) {
     const data = seriesModel?.getData?.();
     const edgeData = seriesModel?.getEdgeData?.();
     let changed = false;
+    let dataIndex = 0;
     data?.eachItemGraphicEl?.((symbolElement) => {
+      const node = nodes[dataIndex];
+      dataIndex += 1;
+      const targetZLevel = node?.role === "network-zone" ? 1 : NODE_ZLEVEL;
+      const targetZ = node?.role === "network-zone" ? 1 : NODE_Z;
+      const targetZ2 = node?.role === "network-zone" ? 1 : NODE_Z2;
       const symbolPath = symbolElement?.getSymbolPath?.() ??
         symbolElement?.childAt?.(0);
       if (
         symbolPath && (
-          number(symbolPath.zlevel) !== NODE_ZLEVEL ||
-          number(symbolPath.z) !== NODE_Z ||
-          number(symbolPath.z2) !== NODE_Z2
+          number(symbolPath.zlevel) !== targetZLevel ||
+          number(symbolPath.z) !== targetZ ||
+          number(symbolPath.z2) !== targetZ2
         )
       ) {
-        symbolPath.zlevel = NODE_ZLEVEL;
-        symbolPath.z = NODE_Z;
-        symbolPath.z2 = NODE_Z2;
+        symbolPath.zlevel = targetZLevel;
+        symbolPath.z = targetZ;
+        symbolPath.z2 = targetZ2;
         symbolPath.markRedraw?.();
         changed = true;
       }
@@ -2076,24 +2651,103 @@ function installNodeLayering(chart) {
 installRouteHoverHighlight(context.panel.chart);
 installNodeLayering(context.panel.chart);
 
+const workstationSubnets = [...new Set(
+  nodes.filter((node) => node.role === "workstation")
+    .map((node) => node.subnet)
+    .filter(Boolean)
+)].sort(compareSubnetNames);
+const workstationSectionTitle = `МОЙ ПК / ${workstationSubnets.length
+  ? workstationSubnets.slice(0, 2).join(" + ")
+  : "VANTAGE"}`;
+
 return {
   animation: false,
+  backgroundColor: isDark ? "#0F1720" : "#F8FAFC",
   legend: {
-    top: 4,
-    left: 8,
-    textStyle: { color: textColor },
-    data: ["Unknown external", "External agent", "Company external", "Gateway", "Behind gateway"],
+    type: "scroll",
+    bottom: 2,
+    left: "center",
+    width: Math.max(220, chartWidth - 32),
+    itemWidth: 14,
+    itemHeight: 9,
+    textStyle: { color: mutedColor, fontSize: 10 },
+    data: ["Workstation", "External agent", "Company public", "Gateway", "Network zone", "Server", "Internet endpoint"],
   },
   graphic: [
     {
+      type: "rect",
+      left: 12,
+      top: 48,
+      z: -20,
+      silent: true,
+      shape: { width: chartWidth * 0.24, height: Math.max(260, chartHeight - 112), r: 12 },
+      style: { fill: isDark ? "rgba(8,145,178,.055)" : "rgba(207,250,254,.42)", stroke: NODE_COLORS.workstation, lineWidth: 1.2, lineDash: [6, 5] },
+    },
+    {
       type: "text",
-      right: 16,
-      top: 8,
+      left: 28,
+      top: 62,
+      z: 100,
+      zlevel: 20,
+      silent: true,
+      style: { text: workstationSectionTitle, fill: NODE_COLORS.workstation, fontSize: 12, fontWeight: 700 },
+    },
+    {
+      type: "rect",
+      left: chartWidth * 0.265,
+      top: 48,
+      z: -20,
+      silent: true,
+      shape: { width: chartWidth * 0.27, height: Math.max(260, chartHeight - 112), r: 12 },
+      style: { fill: sectionFill, stroke: sectionBorderColor, lineWidth: 1.2, lineDash: [6, 5] },
+    },
+    {
+      type: "text",
+      left: chartWidth * 0.28,
+      top: 62,
+      z: 100,
+      zlevel: 20,
+      silent: true,
+      style: { text: "МАРШРУТИЗАЦИЯ / TRANSIT", fill: mutedColor, fontSize: 12, fontWeight: 700 },
+    },
+    {
+      type: "rect",
+      right: 12,
+      top: 48,
+      z: -20,
+      silent: true,
+      shape: { width: chartWidth * 0.44, height: Math.max(260, chartHeight - 112), r: 12 },
+      style: { fill: isDark ? "rgba(124,58,237,.045)" : "rgba(245,243,255,.55)", stroke: isDark ? "rgba(167,139,250,.42)" : "rgba(124,58,237,.3)", lineWidth: 1.2, lineDash: [6, 5] },
+    },
+    {
+      type: "text",
+      right: chartWidth * 0.34,
+      top: 62,
+      z: 100,
+      zlevel: 20,
+      silent: true,
+      style: { text: "СЕТИ И СЕРВЕРЫ", fill: isDark ? "#A78BFA" : "#6D28D9", fontSize: 12, fontWeight: 700 },
+    },
+    {
+      type: "text",
+      left: 16,
+      top: 14,
+      z: 100,
+      zlevel: 20,
       silent: true,
       style: {
-        text: "solid: active   faint dashed: subnet placement   blue dotted: inferred path",
+        text: "{ok|●} reachable   {mixed|●} mixed   {failed|●} probe failed   {stale|···} stale evidence\n{flow|—} observed flow   {path|···} inferred path",
         fill: mutedColor,
         fontSize: 11,
+        lineHeight: 16,
+        rich: {
+          ok: { fill: STATUS_COLORS.fresh, fontWeight: 700 },
+          mixed: { fill: STATUS_COLORS.aging, fontWeight: 700 },
+          failed: { fill: STATUS_COLORS.stale, fontWeight: 700 },
+          stale: { fill: STATUS_COLORS.unknown, fontWeight: 700 },
+          flow: { fill: "#64748B", fontWeight: 700 },
+          path: { fill: "#4C9AFF", fontWeight: 700 },
+        },
       },
     },
   ],
@@ -2129,6 +2783,9 @@ return {
     textStyle: { color: textColor, fontSize: 12 },
     formatter: (params) => {
       if (params.dataType === "edge") {
+        if (params.data.kind === "reachability") {
+          return reachabilityLinkTooltip(params.data);
+        }
         if (params.data.kind === "inferred") {
           return inferredLinkTooltip(params.data);
         }
@@ -2145,53 +2802,86 @@ return {
       id: GRAPH_SERIES_ID,
       type: "graph",
       layout: "none",
-      left: 60,
-      right: 60,
-      top: 90,
-      bottom: 50,
+      left: Math.min(90, chartWidth * 0.07),
+      right: Math.min(220, chartWidth * 0.22),
+      top: 105,
+      bottom: 65,
       roam: true,
       draggable: false,
-      scaleLimit: { min: 0.65, max: 6 },
+      zoom: initialGraphZoom,
+      nodeScaleRatio: 0,
+      scaleLimit: { min: 0.65, max: Math.max(6, initialGraphZoom) },
       data: nodes,
       links,
       categories: [
-        { name: "Unknown external", itemStyle: { color: NODE_COLORS.unmanagedExternal } },
+        { name: "Internet endpoint", itemStyle: { color: NODE_COLORS.unmanagedExternal } },
         { name: "External agent", itemStyle: { color: NODE_COLORS.externalAgent } },
-        { name: "Company external", itemStyle: { color: NODE_COLORS.companyExternal } },
+        { name: "Company public", itemStyle: { color: NODE_COLORS.companyExternal } },
         { name: "Gateway", itemStyle: { color: NODE_COLORS.gateway } },
-        { name: "Behind gateway", itemStyle: { color: NODE_COLORS.behindGateway } },
+        { name: "Server", itemStyle: { color: NODE_COLORS.behindGateway } },
+        { name: "Workstation", itemStyle: { color: NODE_COLORS.workstation } },
+        { name: "Network zone", itemStyle: { color: NODE_COLORS.networkZone } },
       ],
       edgeSymbol: ["none", "arrow"],
       edgeSymbolSize: [0, 10],
       label: {
         show: true,
-        position: "bottom",
-        distance: 7,
+        position: "inside",
+        distance: 0,
         color: textColor,
         fontSize: 11,
         formatter: (params) => {
           const node = params.data;
-          if (node.host) {
-            return node.displayName;
+          if (node.role === "network-zone") {
+            return `{zone|СЕТЬ / ${node.subnet}}\n{zoneMeta|${node.members?.length ?? 0} узл.}`;
           }
-          return node.ip || node.displayName;
+          if (node.role === "unmanaged-external") {
+            return node.ip || node.displayName;
+          }
+          const token = ["fresh", "aging", "stale"].includes(node.freshnessStatus)
+            ? node.freshnessStatus
+            : "unknown";
+          const prefix = node.role === "workstation" ? "МОЙ ПК · " : "";
+          const name = String(node.displayName || node.ip || "unknown");
+          const clipped = name.length > 24 ? `${name.slice(0, 22)}…` : name;
+          const meta = node.ip || node.subnet || node.role;
+          return `{${token}|●} {title|${prefix}${clipped}}\n{meta|${meta}}`;
+        },
+        rich: {
+          fresh: { color: STATUS_COLORS.fresh, fontSize: 12 },
+          aging: { color: STATUS_COLORS.aging, fontSize: 12 },
+          stale: { color: STATUS_COLORS.stale, fontSize: 12 },
+          unknown: { color: STATUS_COLORS.unknown, fontSize: 12 },
+          title: { color: textColor, fontSize: 11, fontWeight: 700, lineHeight: 18 },
+          meta: { color: mutedColor, fontSize: 10, lineHeight: 15 },
+          zone: { color: textColor, fontSize: 11, fontWeight: 700, lineHeight: 17 },
+          zoneMeta: { color: mutedColor, fontSize: 10, lineHeight: 14 },
         },
       },
       edgeLabel: {
-        show: false,
+        show: true,
         color: mutedColor,
         fontSize: 10,
         backgroundColor: panelColor,
         padding: [2, 4],
         borderRadius: 2,
-        formatter: (params) =>
-          params.data.kind === "direct" && params.data.active > 0 ? params.data.label : "",
+        formatter: (params) => {
+          if (params.data.kind === "reachability") {
+            return params.data.status === "stale"
+              ? `stale · ${params.data.label}`
+              : params.data.label;
+          }
+          return "";
+        },
       },
       emphasis: {
         focus: "none",
         lineStyle: { opacity: 1, width: EDGE_WIDTH },
         label: { show: true },
-        edgeLabel: { show: true },
+        edgeLabel: {
+          show: true,
+          formatter: (params) => params.data.label ?? "",
+        },
       },
       blur: {
         itemStyle: { opacity: 0.12 },

@@ -82,7 +82,7 @@ the Grafana dashboard JSON, and `SHA256SUMS`.
 sudo apt install ./dnsnetscapeatlas_<version>_amd64.deb
 sudo editor /opt/dnsnetscapeatlas/atlas-agent.json
 sudo /opt/dnsnetscapeatlas/atlas collect \
-  -config /opt/dnsnetscapeatlas/atlas-agent.json -print
+  -config /opt/dnsnetscapeatlas/atlas-agent.json -print --no-state
 sudo systemctl enable --now dnsnetscapeatlas.service
 ```
 
@@ -375,7 +375,7 @@ reachability from an internal result.
 After changing the Debian configuration, validate and restart the service:
 
 ```bash
-sudo /opt/dnsnetscapeatlas/atlas collect -config /opt/dnsnetscapeatlas/atlas-agent.json -print
+sudo /opt/dnsnetscapeatlas/atlas collect -config /opt/dnsnetscapeatlas/atlas-agent.json -print --no-state
 sudo systemctl restart dnsnetscapeatlas.service
 ```
 
@@ -393,7 +393,25 @@ discovery snapshot immediately without changing the automatic schedule.
 `collect -print --no-state` is the strict one-shot audit path: it neither reads
 nor writes the state file and can run while the service owns the state lock.
 Normal `collect` and `run` use an inter-process lock so two writers cannot lose
-flow, schedule, or discovery-cache updates.
+flow, schedule, or discovery-cache updates. The lock file contains diagnostic
+owner metadata (PID, operation, version, start time, config, and state path),
+but only the operating-system lock is authoritative. A leftover `.lock` file
+without a live owner does not block startup and must not be deleted as a
+recovery procedure.
+
+The Debian package already runs one `atlas run` instance through systemd. Use
+the service instead of starting a second writer:
+
+```bash
+sudo systemctl status dnsnetscapeatlas.service --no-pager
+sudo systemctl restart dnsnetscapeatlas.service
+```
+
+For a parallel inspection while the service is active, use `collect --no-state`.
+To run a stateful foreground instance intentionally, first stop the unit and
+wait until it is inactive. A lock conflict exits with code 73, which prevents
+systemd from entering a restart loop while a separately started writer owns the
+state.
 
 Provide the optional bearer token through an environment variable instead of
 shell history or source control:
@@ -473,20 +491,40 @@ sudo grafana cli plugins install volkovlabs-echarts-panel
 sudo systemctl restart grafana-server
 ```
 
-The Network Inventory map uses stable host IDs and organizes infrastructure into
-vertical tiers:
+The Infrastructure routing and workstation access map follows the documentation
+layout from left to right:
 
-1. Unknown external endpoints in red.
-2. External endpoints with an agent in yellow.
-3. Managed company external addresses in green.
-4. Agentless gateways as blue diamonds inside the compact local-subnet grid.
-   Each attached or routed CIDR remains a separate cyan-shaded group, connected
-   to its gateway with a faint dashed topology link.
+1. The workstation/probe vantage and compact Internet entry points.
+2. Public or edge hosts.
+3. A dedicated routing/transit column with agentless gateways.
+4. Dashed CIDR containers with their server cards.
+
+Set the workstation agent's `discovery.vantage` to a stable name containing
+`pc`, `workstation`, `desktop`, or `client`; `corp-pc` is the recommended value.
+This is an explicit metric label, not a hostname heuristic. DNS and HTTP probes
+continue to bypass the workstation hosts file.
+
+The map overlays read-only `site_probe_reachable` and `tcp_probe_success`
+evidence from that vantage. Green means the endpoint was reached, red dashed
+means the probe did not confirm access, and amber means the route contains both
+successful and failed endpoint/port results. A red route does not claim that
+the whole machine is down. Route evidence is dated by the vantage's
+`discovery_timestamp_seconds`: observations below 10 minutes old remain
+current for the default five-minute discovery cycle; older or undated evidence
+is grey and dotted instead of being presented as a current access result.
+Agent-card freshness is independent and uses the snapshot timestamp: the dot is
+green below 3 minutes, amber below 10 minutes, red when older, and grey when no
+timestamp is available.
+
+Each populated internal CIDR is a first-class network-zone card. Placement
+therefore reads `gateway -> CIDR zone -> server`, rather than attaching a CIDR
+caption to an arbitrary first server. Cards retain distinct subnet accents and
+the map keeps fixed deterministic coordinates while supporting zoom and pan.
 
 Hovering a host displays OS, memory, disks, interfaces, and listeners. Hovering
 an arrow displays the complete route to its final address in addition to
-protocol, port, processes, traffic, and the selected gateway. Hovering a cyan
-node highlights every observed route that originated from it, including all
+protocol, port, processes, traffic, and the selected gateway. Hovering a server
+card highlights every observed route that originated from it, including all
 segments after the gateway, and reveals the final external IP labels. The
 overview arranges unmanaged external endpoints in a compact multi-row grid; use
 the mouse wheel to zoom and drag the map to pan.
@@ -551,10 +589,21 @@ On Debian or Ubuntu, run as root:
 sudo atlas upgrade
 ```
 
-The command downloads the latest matching package and checksum, verifies package
-metadata and SHA-256, preserves conffiles, installs the package, and restarts the
-service. Use `--force` to reinstall the current version or `--no-restart` to
-defer service restart.
+The command checks the installed `dpkg` package, `/opt` binary, config, and unit
+independently from the version of the CLI that invoked it. When installation is
+missing or mismatched, it downloads the latest matching package and checksum,
+verifies package metadata and SHA-256, preserves existing conffiles, restores a
+missing conffile, and installs it. It then runs `systemctl daemon-reload`,
+enables and restarts the single packaged service, and verifies twice that the
+same active non-zero MainPID and systemd InvocationID hold the real OS state
+lock with the expected release version. This service reconciliation also runs
+when the latest version is already installed, so `atlas upgrade` can repair a
+disabled or stopped unit without replacing a healthy package.
+
+An unrelated manual writer is never killed and its lock is never removed; the
+upgrade reports its owner metadata and the failed service status instead. Use
+`--force` to reinstall the current version or `--no-restart` to explicitly skip
+service reconciliation and verification.
 
 For private GitHub releases, provide a read-only token only through the
 environment:

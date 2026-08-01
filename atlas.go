@@ -365,6 +365,13 @@ const (
 	defaultMetricsJitterMinutes          = 1
 	defaultUpgradeRepository             = "Dpsley/DnsNetScapeAtlas"
 	defaultUpgradeTimeout                = 5 * time.Minute
+	installedPackageName                 = "dnsnetscapeatlas"
+	installedServiceName                 = "dnsnetscapeatlas.service"
+	installedAtlasBinaryPath             = "/opt/dnsnetscapeatlas/atlas"
+	installedAtlasConfigPath             = "/opt/dnsnetscapeatlas/atlas-agent.json"
+	installedAtlasServicePath            = "/lib/systemd/system/dnsnetscapeatlas.service"
+	serviceVerificationTimeout           = 10 * time.Second
+	agentStateInUseExitCode              = 73 // sysexits.h EX_CANTCREAT
 )
 
 func main() {
@@ -393,7 +400,14 @@ func main() {
 	}
 
 	if err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		if isAgentStateInUse(err) {
+			// EX_CANTCREAT: a second state writer cannot be created safely. The
+			// systemd unit treats this as a non-restartable operator conflict so
+			// it does not spin while a manually started writer owns the lock.
+			os.Exit(agentStateInUseExitCode)
+		}
+		os.Exit(1)
 	}
 }
 
@@ -418,6 +432,15 @@ type githubRelease struct {
 type githubReleaseAsset struct {
 	Name        string `json:"name"`
 	DownloadURL string `json:"browser_download_url"`
+}
+
+type systemCommandRunner func(context.Context, string, ...string) ([]byte, error)
+
+type installedServiceState struct {
+	ActiveState  string
+	SubState     string
+	MainPID      int
+	InvocationID string
 }
 
 func upgradeCommand(args []string) error {
@@ -450,75 +473,291 @@ func upgradeCommand(args []string) error {
 	if latestVersion == "" {
 		return errors.New("latest GitHub release does not contain a version tag")
 	}
-	if latestVersion == version && !*force {
-		fmt.Printf("DnsNetScapeAtlas %s is already the latest release\n", version)
+	packageVersion, packageInstalled := installedDebPackageVersion(ctx)
+	binaryVersion, binaryInstalled := installedAtlasBinaryVersion(ctx)
+	requiredFilesPresent := installationFilesPresent(
+		installedAtlasConfigPath,
+		installedAtlasServicePath,
+	)
+	installRequired := upgradeInstallationRequired(
+		latestVersion,
+		packageVersion,
+		packageInstalled,
+		binaryVersion,
+		binaryInstalled,
+		requiredFilesPresent,
+		*force,
+	)
+
+	if installRequired {
+		packageName := fmt.Sprintf("dnsnetscapeatlas_%s_%s.deb", latestVersion, arch)
+		packageAsset, ok := releaseAssetByName(release.Assets, packageName)
+		if !ok {
+			return fmt.Errorf("release %s does not contain %s", release.TagName, packageName)
+		}
+		checksumAsset, ok := releaseAssetByName(release.Assets, "SHA256SUMS")
+		if !ok {
+			return fmt.Errorf("release %s does not contain SHA256SUMS", release.TagName)
+		}
+
+		checksumData, err := downloadBytes(ctx, client, checksumAsset.DownloadURL, 1<<20, *githubToken)
+		if err != nil {
+			return fmt.Errorf("download SHA256SUMS: %w", err)
+		}
+		expectedChecksum, err := checksumForFile(string(checksumData), packageName)
+		if err != nil {
+			return err
+		}
+		packageData, err := downloadBytes(ctx, client, packageAsset.DownloadURL, 200<<20, *githubToken)
+		if err != nil {
+			return fmt.Errorf("download %s: %w", packageName, err)
+		}
+		actualChecksum := fmt.Sprintf("%x", sha256.Sum256(packageData))
+		if !strings.EqualFold(actualChecksum, expectedChecksum) {
+			return fmt.Errorf("SHA256 mismatch for %s: got %s, want %s", packageName, actualChecksum, expectedChecksum)
+		}
+
+		tempDir, err := os.MkdirTemp("", "dnsnetscapeatlas-upgrade-*")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tempDir)
+		packagePath := filepath.Join(tempDir, packageName)
+		if err := os.WriteFile(packagePath, packageData, 0o600); err != nil {
+			return err
+		}
+		if err := verifyDebPackage(packagePath, latestVersion, arch); err != nil {
+			return err
+		}
+
+		install := exec.CommandContext(ctx, "apt-get", debianPackageInstallArgs(packagePath)...)
+		install.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
+		install.Stdout = os.Stdout
+		install.Stderr = os.Stderr
+		if err := install.Run(); err != nil {
+			return fmt.Errorf("install %s: %w", packageName, err)
+		}
+	}
+
+	if *noRestart {
+		fmt.Printf("DnsNetScapeAtlas %s is installed; service reconciliation skipped (--no-restart)\n", latestVersion)
 		return nil
 	}
-
-	packageName := fmt.Sprintf("dnsnetscapeatlas_%s_%s.deb", latestVersion, arch)
-	packageAsset, ok := releaseAssetByName(release.Assets, packageName)
-	if !ok {
-		return fmt.Errorf("release %s does not contain %s", release.TagName, packageName)
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return errors.New("DnsNetScapeAtlas is installed, but systemctl is unavailable; rerun with --no-restart only when service management is intentionally external")
 	}
-	checksumAsset, ok := releaseAssetByName(release.Assets, "SHA256SUMS")
-	if !ok {
-		return fmt.Errorf("release %s does not contain SHA256SUMS", release.TagName)
-	}
-
-	checksumData, err := downloadBytes(ctx, client, checksumAsset.DownloadURL, 1<<20, *githubToken)
-	if err != nil {
-		return fmt.Errorf("download SHA256SUMS: %w", err)
-	}
-	expectedChecksum, err := checksumForFile(string(checksumData), packageName)
-	if err != nil {
-		return err
-	}
-	packageData, err := downloadBytes(ctx, client, packageAsset.DownloadURL, 200<<20, *githubToken)
-	if err != nil {
-		return fmt.Errorf("download %s: %w", packageName, err)
-	}
-	actualChecksum := fmt.Sprintf("%x", sha256.Sum256(packageData))
-	if !strings.EqualFold(actualChecksum, expectedChecksum) {
-		return fmt.Errorf("SHA256 mismatch for %s: got %s, want %s", packageName, actualChecksum, expectedChecksum)
-	}
-
-	tempDir, err := os.MkdirTemp("", "dnsnetscapeatlas-upgrade-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tempDir)
-	packagePath := filepath.Join(tempDir, packageName)
-	if err := os.WriteFile(packagePath, packageData, 0o600); err != nil {
-		return err
-	}
-	if err := verifyDebPackage(packagePath, latestVersion, arch); err != nil {
-		return err
-	}
-
-	install := exec.CommandContext(ctx, "apt-get",
-		"-o", "Dpkg::Options::=--force-confold",
-		"install", "-y", "--reinstall", packagePath,
+	serviceState, err := reconcileInstalledService(
+		ctx,
+		latestVersion,
+		installedAtlasConfigPath,
+		runSystemCommand,
 	)
-	install.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-	install.Stdout = os.Stdout
-	install.Stderr = os.Stderr
-	if err := install.Run(); err != nil {
-		return fmt.Errorf("install %s: %w", packageName, err)
+	if err != nil {
+		return fmt.Errorf("DnsNetScapeAtlas %s is installed, but the single service instance is not healthy: %w", latestVersion, err)
+	}
+	fmt.Printf("DnsNetScapeAtlas %s is installed; %s is enabled and running as PID %d\n",
+		latestVersion, installedServiceName, serviceState.MainPID)
+	return nil
+}
+
+func installedDebPackageVersion(ctx context.Context) (string, bool) {
+	output, err := exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${Status}\n${Version}\n", installedPackageName).Output()
+	if err != nil {
+		return "", false
+	}
+	return parseInstalledDebPackageVersion(string(output))
+}
+
+func parseInstalledDebPackageVersion(output string) (string, bool) {
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	if len(lines) < 2 || strings.TrimSpace(lines[0]) != "install ok installed" {
+		return "", false
+	}
+	installedVersion := strings.TrimSpace(lines[1])
+	return installedVersion, installedVersion != ""
+}
+
+func upgradeInstallationRequired(
+	latestVersion string,
+	packageVersion string,
+	packageInstalled bool,
+	binaryVersion string,
+	binaryInstalled bool,
+	requiredFilesPresent bool,
+	force bool,
+) bool {
+	return force || !packageInstalled || !binaryInstalled || !requiredFilesPresent ||
+		packageVersion != latestVersion || binaryVersion != latestVersion
+}
+
+func installationFilesPresent(paths ...string) bool {
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+	}
+	return true
+}
+
+func debianPackageInstallArgs(packagePath string) []string {
+	return []string{
+		"-o", "Dpkg::Options::=--force-confold",
+		"-o", "Dpkg::Options::=--force-confmiss",
+		"install", "-y", "--reinstall", packagePath,
+	}
+}
+
+func installedAtlasBinaryVersion(ctx context.Context) (string, bool) {
+	output, err := exec.CommandContext(ctx, installedAtlasBinaryPath, "version").Output()
+	if err != nil {
+		return "", false
+	}
+	installedVersion := strings.TrimSpace(string(output))
+	return installedVersion, installedVersion != ""
+}
+
+func runSystemCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
+
+func reconcileInstalledService(
+	ctx context.Context,
+	expectedVersion string,
+	configPath string,
+	run systemCommandRunner,
+) (installedServiceState, error) {
+	statePath, err := agentStatePathFromConfig(configPath)
+	if err != nil {
+		return installedServiceState{}, fmt.Errorf("read installed config %q: %w", configPath, err)
+	}
+	lockPath := statePath + ".lock"
+
+	for _, args := range [][]string{
+		{"daemon-reload"},
+		{"enable", installedServiceName},
+		{"restart", installedServiceName},
+	} {
+		if output, err := run(ctx, "systemctl", args...); err != nil {
+			return installedServiceState{}, fmt.Errorf("systemctl %s failed: %s", strings.Join(args, " "), commandFailure(output, err))
+		}
+	}
+	if output, err := run(ctx, "systemctl", "is-enabled", "--quiet", installedServiceName); err != nil {
+		return installedServiceState{}, fmt.Errorf("service is not enabled: %s", commandFailure(output, err))
 	}
 
-	if !*noRestart {
-		if _, err := exec.LookPath("systemctl"); err != nil {
-			fmt.Printf("Package installed; systemctl is unavailable, so no service restart was requested\n")
-			fmt.Printf("Upgraded DnsNetScapeAtlas from %s to %s\n", version, latestVersion)
-			return nil
+	deadline := time.Now().Add(serviceVerificationTimeout)
+	var lastState installedServiceState
+	var lastOwner *agentStateLockOwner
+	var lastLockProbeErr error
+	stable := 0
+	stablePID := 0
+	stableInvocationID := ""
+	for time.Now().Before(deadline) {
+		output, stateErr := run(ctx, "systemctl", "show", installedServiceName,
+			"--property=ActiveState", "--property=SubState", "--property=MainPID",
+			"--property=InvocationID")
+		if stateErr == nil {
+			lastState = parseInstalledServiceState(string(output))
+			lastOwner = readAgentStateLockOwner(lockPath)
+			lockHeld, lockErr := agentStateLockIsHeld(lockPath)
+			lastLockProbeErr = lockErr
+			ownerMatches := lastOwner != nil &&
+				lastOwner.PID == lastState.MainPID &&
+				lastOwner.Operation == "run" &&
+				lastOwner.Version == expectedVersion &&
+				lastOwner.InvocationID != "" &&
+				lastOwner.InvocationID == lastState.InvocationID
+			if lastState.ActiveState == "active" && lastState.SubState == "running" &&
+				lastState.MainPID > 0 && ownerMatches && lockErr == nil && lockHeld {
+				if stablePID == lastState.MainPID && stableInvocationID == lastState.InvocationID {
+					stable++
+				} else {
+					stablePID = lastState.MainPID
+					stableInvocationID = lastState.InvocationID
+					stable = 1
+				}
+				if stable >= 2 {
+					return lastState, nil
+				}
+			} else {
+				stable = 0
+				stablePID = 0
+				stableInvocationID = ""
+			}
+		} else {
+			stable = 0
+			stablePID = 0
+			stableInvocationID = ""
 		}
-		restart := exec.CommandContext(ctx, "systemctl", "restart", "dnsnetscapeatlas.service")
-		if output, err := restart.CombinedOutput(); err != nil {
-			return fmt.Errorf("package installed, but service restart failed: %s", strings.TrimSpace(string(output)))
+		timer := time.NewTimer(300 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return installedServiceState{}, ctx.Err()
+		case <-timer.C:
 		}
 	}
-	fmt.Printf("Upgraded DnsNetScapeAtlas from %s to %s\n", version, latestVersion)
-	return nil
+
+	status, _ := run(ctx, "systemctl", "status", "--no-pager", "--full", installedServiceName)
+	detail := fmt.Sprintf("active=%s sub=%s main_pid=%d", lastState.ActiveState, lastState.SubState, lastState.MainPID)
+	if lastOwner != nil {
+		detail += fmt.Sprintf(", recorded state lock metadata=atlas %s pid %d version %s", lastOwner.Operation, lastOwner.PID, lastOwner.Version)
+	}
+	if lastLockProbeErr != nil {
+		detail += ", state lock probe=" + lastLockProbeErr.Error()
+	}
+	if trimmed := strings.TrimSpace(string(status)); trimmed != "" {
+		detail += "; " + trimmed
+	}
+	return installedServiceState{}, errors.New(detail)
+}
+
+func commandFailure(output []byte, err error) string {
+	if message := strings.TrimSpace(string(output)); message != "" {
+		return message
+	}
+	return err.Error()
+}
+
+func parseInstalledServiceState(output string) installedServiceState {
+	state := installedServiceState{}
+	for _, line := range strings.Split(output, "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "ActiveState":
+			state.ActiveState = value
+		case "SubState":
+			state.SubState = value
+		case "MainPID":
+			state.MainPID, _ = strconv.Atoi(value)
+		case "InvocationID":
+			state.InvocationID = value
+		}
+	}
+	return state
+}
+
+func agentStatePathFromConfig(configPath string) (string, error) {
+	payload, err := os.ReadFile(configPath)
+	if err != nil {
+		return "", err
+	}
+	var cfg Config
+	if err := json.Unmarshal(payload, &cfg); err != nil {
+		return "", err
+	}
+	statePath := strings.TrimSpace(cfg.StateFile)
+	if statePath == "" {
+		statePath = "atlas-agent-state.json"
+	}
+	if !filepath.IsAbs(statePath) {
+		statePath = filepath.Join(filepath.Dir(configPath), statePath)
+	}
+	return filepath.Clean(statePath), nil
 }
 
 func debianArchitecture(goarch string) (string, error) {
@@ -663,7 +902,7 @@ func collectCommand(args []string) error {
 	state := newAgentState()
 	var stateLock *agentStateLock
 	if !*noState {
-		stateLock, err = acquireAgentStateLock(cfg.StateFile)
+		stateLock, err = acquireAgentStateLock(cfg.StateFile, "collect", *configPath)
 		if err != nil {
 			return err
 		}
@@ -712,7 +951,7 @@ func runCommand(args []string) error {
 		interval = 5 * time.Second
 	}
 
-	stateLock, err := acquireAgentStateLock(cfg.StateFile)
+	stateLock, err := acquireAgentStateLock(cfg.StateFile, "run", *configPath)
 	if err != nil {
 		return err
 	}

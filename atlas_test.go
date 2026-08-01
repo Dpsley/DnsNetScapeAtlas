@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -570,24 +572,76 @@ func TestHostnameCachePersistsInAgentState(t *testing.T) {
 
 func TestAgentStateLockPreventsConcurrentWriters(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "atlas-agent-state.json")
-	first, err := acquireAgentStateLock(statePath)
+	first, err := acquireAgentStateLock(statePath, "run", "/etc/atlas-agent.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second, secondErr := acquireAgentStateLock(statePath); secondErr == nil {
+	if second, secondErr := acquireAgentStateLock(statePath, "collect", "/etc/atlas-agent.json"); secondErr == nil {
 		_ = second.Close()
 		_ = first.Close()
 		t.Fatal("second writer acquired the same agent state")
+	} else {
+		var busy *agentStateInUseError
+		if !errors.As(secondErr, &busy) || busy.Owner == nil {
+			t.Fatalf("contention error does not expose lock owner: %T %v", secondErr, secondErr)
+		}
+		if busy.Owner.PID != os.Getpid() || busy.Owner.Operation != "run" ||
+			busy.Owner.Version != version {
+			t.Fatalf("unexpected lock owner metadata: %#v", busy.Owner)
+		}
+		message := secondErr.Error()
+		if !strings.Contains(message, "--no-state") ||
+			!strings.Contains(message, "stopping the owning service") {
+			t.Fatalf("collect contention is not actionable: %s", message)
+		}
 	}
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}
-	third, err := acquireAgentStateLock(statePath)
+	third, err := acquireAgentStateLock(statePath, "run", "/etc/atlas-agent.json")
 	if err != nil {
 		t.Fatalf("state lock was not released: %v", err)
 	}
 	if err := third.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAgentStateLockIgnoresStaleMetadataWithoutOSLock(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "atlas-agent-state.json")
+	lockPath := statePath + ".lock"
+	stale := `{"schema_version":1,"pid":999999,"operation":"run","version":"old","state_path":"stale"}`
+	if err := os.WriteFile(lockPath, []byte(stale), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	lock, err := acquireAgentStateLock(statePath, "collect", "/tmp/atlas-agent.json")
+	if err != nil {
+		t.Fatalf("stale metadata blocked a live acquisition: %v", err)
+	}
+	defer lock.Close()
+
+	owner := readAgentStateLockOwner(lockPath)
+	if owner == nil || owner.PID != os.Getpid() || owner.Operation != "collect" ||
+		owner.StatePath != cleanDiagnosticPath(statePath) {
+		t.Fatalf("stale metadata was not replaced: %#v", owner)
+	}
+}
+
+func TestRunStateLockErrorDirectsOperatorToService(t *testing.T) {
+	err := (&agentStateInUseError{
+		Operation: "run",
+		StatePath: "/opt/dnsnetscapeatlas/atlas-agent-state.json",
+		Owner: &agentStateLockOwner{
+			PID:       42,
+			Operation: "run",
+			Version:   "0.2.25",
+		},
+	}).Error()
+	if !strings.Contains(err, "do not start a second writer") ||
+		!strings.Contains(err, "systemctl status dnsnetscapeatlas.service") ||
+		!strings.Contains(err, "systemctl restart dnsnetscapeatlas.service") {
+		t.Fatalf("run contention is not actionable: %s", err)
 	}
 }
 
@@ -854,6 +908,298 @@ func TestUpgradeChecksumHelpers(t *testing.T) {
 	packageName, packageVersion, packageArch, err := parseDebPackageMetadata("Package: dnsnetscapeatlas\nVersion: 0.1.11\nArchitecture: amd64\n")
 	if err != nil || packageName != "dnsnetscapeatlas" || packageVersion != "0.1.11" || packageArch != "amd64" {
 		t.Fatalf("parseDebPackageMetadata = %q %q %q, %v", packageName, packageVersion, packageArch, err)
+	}
+	if installedVersion, ok := parseInstalledDebPackageVersion("install ok installed\n0.2.26\n"); !ok || installedVersion != "0.2.26" {
+		t.Fatalf("parseInstalledDebPackageVersion = %q, %v", installedVersion, ok)
+	}
+	for _, test := range []struct {
+		name             string
+		packageVersion   string
+		packageInstalled bool
+		binaryVersion    string
+		binaryInstalled  bool
+		requiredFiles    bool
+		force            bool
+		want             bool
+	}{
+		{name: "healthy installation", packageVersion: "0.2.26", packageInstalled: true, binaryVersion: "0.2.26", binaryInstalled: true, requiredFiles: true, want: false},
+		{name: "missing package", binaryVersion: "0.2.26", binaryInstalled: true, requiredFiles: true, want: true},
+		{name: "missing binary", packageVersion: "0.2.26", packageInstalled: true, requiredFiles: true, want: true},
+		{name: "missing required file", packageVersion: "0.2.26", packageInstalled: true, binaryVersion: "0.2.26", binaryInstalled: true, want: true},
+		{name: "package mismatch", packageVersion: "0.2.25", packageInstalled: true, binaryVersion: "0.2.26", binaryInstalled: true, requiredFiles: true, want: true},
+		{name: "binary mismatch", packageVersion: "0.2.26", packageInstalled: true, binaryVersion: "0.2.25", binaryInstalled: true, requiredFiles: true, want: true},
+		{name: "forced reinstall", packageVersion: "0.2.26", packageInstalled: true, binaryVersion: "0.2.26", binaryInstalled: true, requiredFiles: true, force: true, want: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := upgradeInstallationRequired("0.2.26", test.packageVersion, test.packageInstalled, test.binaryVersion, test.binaryInstalled, test.requiredFiles, test.force)
+			if got != test.want {
+				t.Fatalf("upgradeInstallationRequired = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestUpgradeInstallationFileAndDpkgOptions(t *testing.T) {
+	directory := t.TempDir()
+	configPath := filepath.Join(directory, "atlas-agent.json")
+	unitPath := filepath.Join(directory, "dnsnetscapeatlas.service")
+	if installationFilesPresent(configPath, unitPath) {
+		t.Fatal("missing installation files were reported as present")
+	}
+	for _, path := range []string{configPath, unitPath} {
+		if err := os.WriteFile(path, []byte("test\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !installationFilesPresent(configPath, unitPath) {
+		t.Fatal("regular installation files were not detected")
+	}
+
+	args := strings.Join(debianPackageInstallArgs("/tmp/atlas.deb"), " ")
+	for _, required := range []string{
+		"Dpkg::Options::=--force-confold",
+		"Dpkg::Options::=--force-confmiss",
+		"install -y --reinstall /tmp/atlas.deb",
+	} {
+		if !strings.Contains(args, required) {
+			t.Fatalf("apt-get arguments %q do not contain %q", args, required)
+		}
+	}
+}
+
+func TestParseInstalledServiceState(t *testing.T) {
+	state := parseInstalledServiceState("ActiveState=active\nSubState=running\nMainPID=4242\nInvocationID=abc123\n")
+	if state.ActiveState != "active" || state.SubState != "running" || state.MainPID != 4242 || state.InvocationID != "abc123" {
+		t.Fatalf("unexpected service state: %#v", state)
+	}
+}
+
+func TestAgentStatePathFromInstalledConfig(t *testing.T) {
+	directory := t.TempDir()
+	configPath := filepath.Join(directory, "atlas-agent.json")
+	if err := os.WriteFile(configPath, []byte(`{"state_file":"var/atlas-state.json"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	statePath, err := agentStatePathFromConfig(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(directory, "var", "atlas-state.json")
+	if statePath != want {
+		t.Fatalf("state path = %q, want %q", statePath, want)
+	}
+}
+
+func TestReadAgentStateLockOwnerRejectsOversizedMetadata(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "atlas-state.json.lock")
+	if err := os.WriteFile(lockPath, []byte(strings.Repeat("x", maxStateLockOwnerJSONBytes+1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if owner := readAgentStateLockOwner(lockPath); owner != nil {
+		t.Fatalf("oversized lock metadata was accepted: %#v", owner)
+	}
+}
+
+func TestReconcileInstalledServiceEnablesRestartsAndVerifiesLockOwner(t *testing.T) {
+	directory := t.TempDir()
+	statePath := filepath.Join(directory, "atlas-state.json")
+	configPath := filepath.Join(directory, "atlas-agent.json")
+	if err := os.WriteFile(configPath, []byte(fmt.Sprintf(`{"state_file":%q}`, statePath)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("INVOCATION_ID", "test-invocation")
+	stateLock, err := acquireAgentStateLock(statePath, "run", configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stateLock.Close()
+	wantPID := os.Getpid()
+
+	var calls []string
+	runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		if len(args) > 0 && args[0] == "show" {
+			return []byte(fmt.Sprintf(
+				"ActiveState=active\nSubState=running\nMainPID=%d\nInvocationID=test-invocation\n",
+				wantPID,
+			)), nil
+		}
+		return nil, nil
+	}
+	state, err := reconcileInstalledService(context.Background(), version, configPath, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.MainPID != wantPID {
+		t.Fatalf("verified PID = %d, want %d", state.MainPID, wantPID)
+	}
+	wantPrefix := []string{
+		"systemctl daemon-reload",
+		"systemctl enable " + installedServiceName,
+		"systemctl restart " + installedServiceName,
+		"systemctl is-enabled --quiet " + installedServiceName,
+	}
+	if len(calls) < len(wantPrefix)+2 {
+		t.Fatalf("too few service calls: %#v", calls)
+	}
+	for index, want := range wantPrefix {
+		if calls[index] != want {
+			t.Fatalf("service call %d = %q, want %q", index, calls[index], want)
+		}
+	}
+}
+
+func TestReconcileInstalledServiceRejectsUnlockedOwnerMetadata(t *testing.T) {
+	directory := t.TempDir()
+	statePath := filepath.Join(directory, "atlas-state.json")
+	configPath := filepath.Join(directory, "atlas-agent.json")
+	if err := os.WriteFile(configPath, []byte(fmt.Sprintf(`{"state_file":%q}`, statePath)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	owner := agentStateLockOwner{
+		SchemaVersion: agentStateLockOwnerSchema,
+		PID:           os.Getpid(),
+		Operation:     "run",
+		Version:       version,
+		StartedAt:     time.Now().UTC(),
+		StatePath:     statePath,
+		InvocationID:  "unlocked-invocation",
+	}
+	lockFile, err := os.OpenFile(statePath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAgentStateLockOwner(lockFile, owner); err != nil {
+		_ = lockFile.Close()
+		t.Fatal(err)
+	}
+	if err := lockFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "show" {
+			return []byte(fmt.Sprintf(
+				"ActiveState=active\nSubState=running\nMainPID=%d\nInvocationID=unlocked-invocation\n",
+				os.Getpid(),
+			)), nil
+		}
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 650*time.Millisecond)
+	defer cancel()
+	if _, err := reconcileInstalledService(ctx, version, configPath, runner); err == nil {
+		t.Fatal("matching metadata without an authoritative OS lock was accepted")
+	}
+}
+
+func TestReconcileInstalledServiceRequiresConsecutiveChecksForSamePID(t *testing.T) {
+	directory := t.TempDir()
+	statePath := filepath.Join(directory, "atlas-state.json")
+	configPath := filepath.Join(directory, "atlas-agent.json")
+	if err := os.WriteFile(configPath, []byte(fmt.Sprintf(`{"state_file":%q}`, statePath)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateLock, err := acquireAgentStateLock(statePath, "run", configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stateLock.Close()
+
+	firstPID := os.Getpid() + 1000
+	secondPID := os.Getpid() + 2000
+	writeOwner := func(pid int, invocationID string) {
+		t.Helper()
+		if err := writeAgentStateLockOwner(stateLock.file, agentStateLockOwner{
+			SchemaVersion: agentStateLockOwnerSchema,
+			PID:           pid,
+			Operation:     "run",
+			Version:       version,
+			StartedAt:     time.Now().UTC(),
+			StatePath:     statePath,
+			InvocationID:  invocationID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	showCalls := 0
+	runner := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) == 0 || args[0] != "show" {
+			return nil, nil
+		}
+		showCalls++
+		switch showCalls {
+		case 1:
+			writeOwner(firstPID, "first-invocation")
+			return []byte(fmt.Sprintf("ActiveState=active\nSubState=running\nMainPID=%d\nInvocationID=first-invocation\n", firstPID)), nil
+		case 2:
+			return nil, errors.New("transient systemctl failure")
+		default:
+			writeOwner(secondPID, "second-invocation")
+			return []byte(fmt.Sprintf("ActiveState=active\nSubState=running\nMainPID=%d\nInvocationID=second-invocation\n", secondPID)), nil
+		}
+	}
+	state, err := reconcileInstalledService(context.Background(), version, configPath, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.MainPID != secondPID || showCalls != 4 {
+		t.Fatalf("verification accepted unstable observations: state=%#v show_calls=%d", state, showCalls)
+	}
+}
+
+func TestReconcileInstalledServiceRequiresStableInvocation(t *testing.T) {
+	directory := t.TempDir()
+	statePath := filepath.Join(directory, "atlas-state.json")
+	configPath := filepath.Join(directory, "atlas-agent.json")
+	if err := os.WriteFile(configPath, []byte(fmt.Sprintf(`{"state_file":%q}`, statePath)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateLock, err := acquireAgentStateLock(statePath, "run", configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stateLock.Close()
+
+	pid := os.Getpid()
+	writeOwner := func(invocationID string) {
+		t.Helper()
+		if err := writeAgentStateLockOwner(stateLock.file, agentStateLockOwner{
+			SchemaVersion: agentStateLockOwnerSchema,
+			PID:           pid,
+			Operation:     "run",
+			Version:       version,
+			StartedAt:     time.Now().UTC(),
+			StatePath:     statePath,
+			InvocationID:  invocationID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	showCalls := 0
+	runner := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) == 0 || args[0] != "show" {
+			return nil, nil
+		}
+		showCalls++
+		invocationID := "second-invocation"
+		if showCalls == 1 {
+			invocationID = "first-invocation"
+		}
+		writeOwner(invocationID)
+		return []byte(fmt.Sprintf(
+			"ActiveState=active\nSubState=running\nMainPID=%d\nInvocationID=%s\n",
+			pid, invocationID,
+		)), nil
+	}
+	state, err := reconcileInstalledService(context.Background(), version, configPath, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.MainPID != pid || state.InvocationID != "second-invocation" || showCalls != 3 {
+		t.Fatalf("verification accepted an invocation transition: state=%#v show_calls=%d", state, showCalls)
 	}
 }
 
